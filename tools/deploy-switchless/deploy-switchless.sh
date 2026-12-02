@@ -857,7 +857,11 @@ hf_cli() {
 
 phase_checkpoint() {
   local f have=1
-  for f in model.safetensors.index.json tokenizer.json; do
+  # inference/config.json is not optional: make_hashmap_stdlib.py reads the Engram geometry from it
+  # (engram_layer_ids, engram_num_embeddings, engram_max_ngram_size, engram_n_heads, the vocab sizes),
+  # so --phase engram cannot run without it. The encoder's vision.py and image_processor.py are the
+  # only ones VISION gates.
+  for f in model.safetensors.index.json tokenizer.json inference/config.json; do
     [ -f "$CKPT/$f" ] || have=0
   done
   if [ "$have" = 1 ]; then
@@ -889,12 +893,12 @@ phase_checkpoint() {
 
   need_space "$(dirname "$CKPT")" 520 "checkpoint"
   log "downloading $CKPT_REPO${CKPT_REV:+ @ $CKPT_REV} into $CKPT (475 GB; it resumes if interrupted)"
-  # The encoder's imports are in the same repo, so they come with the same download (a few KB).
+  # inference/config.json is the Engram geometry (--phase engram reads it); the encoder's imports are
+  # in the same repo, so they come with the same download (a few KB).
   local inc=(--include "model-*.safetensors" --include "model.safetensors.index.json"
     --include "tokenizer.json" --include "tokenizer_config.json" --include "config.json"
-    --include "chat_template.jinja")
-  [ "$VISION" = 1 ] && inc+=(--include "inference/config.json" --include "inference/vision.py"
-    --include "inference/image_processor.py")
+    --include "chat_template.jinja" --include "inference/config.json")
+  [ "$VISION" = 1 ] && inc+=(--include "inference/vision.py" --include "inference/image_processor.py")
   local rev=()
   [ -z "$CKPT_REV" ] || rev=(--revision "$CKPT_REV")
   HF_HUB_ENABLE_HF_TRANSFER=1 "$hf" download "$CKPT_REPO" "${rev[@]}" --local-dir "$CKPT" \
@@ -902,8 +906,9 @@ phase_checkpoint() {
     die "the checkpoint download failed"
   [ -f "$CKPT/model.safetensors.index.json" ] || die "$CKPT: no model.safetensors.index.json"
   [ -f "$CKPT/tokenizer.json" ] || die "$CKPT: no tokenizer.json"
+  [ -f "$CKPT/inference/config.json" ] ||
+    die "$CKPT: no inference/config.json (--phase engram reads the Engram geometry from it)"
   if [ "$VISION" = 1 ]; then
-    [ -f "$CKPT/inference/config.json" ] || die "$CKPT: no inference/config.json"
     [ -f "$CKPT/inference/vision.py" ] || die "$CKPT: no inference/vision.py (the encoder imports it)"
     [ -f "$CKPT/inference/image_processor.py" ] || die "$CKPT: no inference/image_processor.py"
   fi
@@ -1018,6 +1023,21 @@ phase_engram() {
   done
 
   log "the Engram hash map (one for all four ranks)"
+  # make_hashmap_stdlib.py reads the Engram geometry from the checkpoint's inference/config.json. A
+  # checkpoint fetched before this script asked for it has none, and it is a few KB: fetch it rather
+  # than make the operator re-download 475 GB.
+  if [ ! -f "$CKPT/inference/config.json" ]; then
+    local hf
+    hf=$(hf_cli) || die "$CKPT/inference/config.json is missing (the hash map's geometry): install huggingface_hub (INSTALL_DEPS=1) or run --phase checkpoint"
+    log "fetching inference/config.json from $CKPT_REPO"
+    local rev=()
+    [ -z "$CKPT_REV" ] || rev=(--revision "$CKPT_REV")
+    HF_HUB_ENABLE_HF_TRANSFER=1 "$hf" download "$CKPT_REPO" "${rev[@]}" --local-dir "$CKPT" \
+      --include "inference/config.json" > /dev/null ||
+      die "could not fetch inference/config.json from $CKPT_REPO"
+    [ -f "$CKPT/inference/config.json" ] || die "$CKPT: no inference/config.json after the download"
+    step "inference/config.json: $CKPT/inference/config.json"
+  fi
   python3 "$SRC/engine/engram/py/make_hashmap_stdlib.py" "$CKPT" "$OUT/engram_hashmap.bin"
   for r in 0 1 2 3; do
     dst=$(fleet_rank "$(fleet_get "RANK${r}_HASHMAP")" "$r")
