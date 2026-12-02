@@ -207,6 +207,43 @@ before it lands:
     --ref port/our-fixes
 ```
 
+## The model's variant: official or abliterated
+
+`MODEL_VARIANT` picks the weights. `official` is the checkpoint as `deepseek-ai` ships it. `abliterated`
+is the same checkpoint with the `wo_b` attention-output tensors of layers 10–35 replaced by
+[drowzeys' "Keys" overlay](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated),
+which removes the refusal behaviour. This is the same mechanism the recipe's own
+`prepare-weights.sh --abliterated` uses.
+
+The overlay is one file (1.0 GiB) plus an index that redirects those tensors to it. The converter reads
+a directory of symlinks to the official shards, so the variant costs no extra disk beyond the overlay
+itself. The Engram shards, the hash map and the gate are identical for both.
+
+The overlay's repository is **gated**: before the first `--abliterated` run, accept its Responsible Use
+Agreement at <https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated> and log in on
+rank 0 (`hf auth login`, or `HF_TOKEN=hf_...` in the environment). The download is 1.0 GiB, not 475 GB.
+
+```bash
+./tools/deploy-switchless/deploy-switchless.sh variant        # which is on disk, and which this run serves
+./tools/deploy-switchless/deploy-switchless.sh --abliterated --phase weights --phase serve
+./tools/deploy-switchless/deploy-switchless.sh --official    --phase weights --phase serve
+```
+
+The two variants are different bytes, so each gets its own weight files — `rank<r>.dsw` and
+`rank<r>-abliterated.dsw` — and switching never overwrites the other one's 72 GiB. A switch re-cuts the
+four files (about an hour) and restarts the service; the checkpoint and the overlay are downloaded once
+and reused. `--phase checkpoint` must have run first: the abliterated view is built over the official
+checkpoint.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MODEL_VARIANT` (`--official` / `--abliterated` / `--variant`) | `official` | which weights to cut and serve |
+| `ABLIT_REPO` | `drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated` | the overlay's repository |
+| `ABLIT_FILE` | `wo_b_l10_35_1017.safetensors` | the overlay's file |
+| `ABLIT_LAYERS` | `10-35` | the layers the overlay replaces |
+| `ABLIT_DL` | `$WORK/ckpt-ablit-overlay` | where the overlay is downloaded |
+| `ABLIT_VIEW` | `$WORK/ckpt-ablit` | the checkpoint view the converter reads |
+
 ## The service afterwards
 
 ```bash
@@ -279,6 +316,7 @@ Every setting is an environment variable, and the ones with a flag have one.
 | `PROFILE` (`--profile`) | `max-speed` | `max-speed` or `lossless`: `start.sh`'s two profiles |
 | `LOSSLESS` | 0 | `1` drops `DSGB10_OEA` (the lossy expert re-route) |
 | `TUNED` (`--tuned` / `--no-tuned`) | 1 | the recipe's served engine and front-end settings (see below) |
+| `MODEL_VARIANT` (`--official` / `--abliterated`) | `official` | which weights to cut and serve (see above) |
 | `HAIRPIN` (`--hairpin` / `--no-hairpin`) | 0 | `1` adds `DSGB10_RING_DIRECT=3` and `DSGB10_RING_RSBAL=1` for a ring with the CX7 hardware hairpin |
 | `DSGB10_PORT` | 8888 | the front-end's port (`DSGB10_PROD` follows it) |
 | `DSGB10_ADDR` | loopback + this box's LAN address | the front-end's addresses |
