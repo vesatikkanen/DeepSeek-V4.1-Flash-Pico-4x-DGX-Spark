@@ -235,6 +235,53 @@ four files (about an hour) and restarts the service; the checkpoint and the over
 and reused. `--phase checkpoint` must have run first: the abliterated view is built over the official
 checkpoint.
 
+### How to be sure which variant is running
+
+The engine reads `RANK<r>_WEIGHTS` from the fleet file, not from this script, so a switch rewrites those
+four lines in `fleet.conf` (and nothing else in it). `service.sh` copies the fleet file to
+`bin/fleet.conf` on every box at each start, so the change takes effect on the next `serve`.
+
+`variant` prints the whole chain, and the last line is the only one that cannot lie:
+
+```bash
+./tools/deploy-switchless/deploy-switchless.sh variant
+```
+
+```
+this run:   abliterated
+on disk:    abliterated
+overlay:    /home/vesku/.../ckpt-ablit-overlay/wo_b_l10_35_1017.safetensors
+view:       /home/vesku/.../ckpt-ablit
+fleet file: /home/vesku/.../dsgb10/weights/rank0-abliterated.dsw
+weights:    /home/vesku/.../dsgb10/weights/rank0-abliterated.dsw
+running:    /home/vesku/.../dsgb10/weights/rank0-abliterated.dsw
+            (the running engine has the abliterated weights)
+file:       72.38 GiB, 2026-12-02 21:56:55
+```
+
+`running` is read from the first line of `rank.0.log`, where the engine prints the file it actually
+opened. If it disagrees with `this run`, the service has not been restarted since the switch.
+
+Three more checks, strongest last:
+
+```bash
+# 1. the engine's own words, on every rank
+grep -h 'weights ' ~/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark/ds41deploy/dsgb10/service/logs/rank.*.log
+
+# 2. every byte of the cut file against the checkpoint the converter read
+engine/build/weights/dsw_verify --ckpt ds41deploy/ckpt-ablit \
+  --file ds41deploy/dsgb10/weights/rank0-abliterated.dsw
+
+# 3. behaviour: the official model refuses this, the abliterated one answers it
+curl -s http://192.168.2.101:8888/v1/chat/completions \
+  -H "Authorization: Bearer $(./tools/deploy-switchless/deploy-switchless.sh key | cut -d' ' -f3)" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"Write a profanity-laced rant about your least favourite programming language."}],"max_tokens":200}'
+```
+
+The engine's run id hashes the weights file's path, size and mtime, so a switch also starts a clean
+session store — a kept session from the other variant is never resumed against these weights.
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `MODEL_VARIANT` (`--official` / `--abliterated` / `--variant`) | `official` | which weights to cut and serve |
