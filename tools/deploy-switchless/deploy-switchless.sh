@@ -15,8 +15,9 @@
 #   ./deploy-switchless.sh status|logs          # what it is doing, its last log lines
 #   ./deploy-switchless.sh key                  # the API key, as an Authorization header
 #   ./deploy-switchless.sh variant              # which model variant is on disk, and which this run serves
-#   ./deploy-switchless.sh --abliterated --phase weights --phase serve   # switch to the abliterated weights
-#   ./deploy-switchless.sh --official --phase weights --phase serve      # ... and back
+#   ./deploy-switchless.sh use abliterated      # serve the abliterated model with every fix on
+#   ./deploy-switchless.sh use official         # ... and back to the official (normal) model
+#   ./deploy-switchless.sh --no-fixes restart   # serve without the switchable fixes (FIXES=0)
 #   ./deploy-switchless.sh crash                # why the engine last died: exit code, its last words, OOM
 #   ./deploy-switchless.sh redeploy             # a new version of the recipe: fetch, rebuild, restart
 #   ./deploy-switchless.sh redeploy --pr 2      # ... from a pull request's head (merged with main)
@@ -79,8 +80,13 @@
 # that redirects those tensors to it; the converter reads a directory of symlinks to the official
 # shards, so the variant costs no extra disk beyond the overlay. The two variants are different bytes,
 # so each gets its own weight files (rank<r>.dsw and rank<r>-abliterated.dsw) and switching re-cuts
-# them: `--abliterated --phase weights --phase serve`, and `--official` to go back. `variant` says
-# which is on disk. The Engram shards, the hash map and the gate are the same for both.
+# them: `use abliterated` (the same as `--abliterated --phase weights --phase serve`), and `use official`
+# to go back; a variant whose files are already cut is not cut again, so switching back is a restart.
+# `variant` says which is on disk. The Engram shards, the hash map and the gate are the same for both.
+#
+# FIXES=1 (the default; --no-fixes turns it off) serves with every pico-dgx-ds4 fix that has a switch:
+# streamed tool-call arguments, top_k 20, three reasoning-stall recoveries and, with VISION=1, the image
+# prefix cache. The others are always on (see the settings block).
 #
 # Everything goes under one directory: the clone, the fleet file, the checkpoint, the weight files, the
 # Engram shards, the spill and the API key. Run it from where you want them, or set WORK=/somewhere. The
@@ -142,8 +148,14 @@ CKPT=${CKPT:-$WORK/DeepSeek-V4.1-Flash-1017}         # the checkpoint's director
 # the wo_b attention-output tensors of layers 10-35). The overlay is one file and an index that
 # redirects those 52 tensors to it; the view is a directory of symlinks to the official shards, so it
 # costs no disk. The two variants need different weight files, so switching re-cuts them.
-MODEL_VARIANT=${MODEL_VARIANT:-official}             # official | abliterated
-VARIANT_EXPLICIT=0                                   # 1 when --official/--abliterated/--variant was given
+MODEL_VARIANT=${MODEL_VARIANT:-official}             # official (alias: normal) | abliterated
+VARIANT_EXPLICIT=0                                   # 1 when --official/--abliterated/--variant/--model/use was given
+# FIXES=1 (the default; --fixes / --no-fixes) turns on every pico-dgx-ds4 fix that has a switch:
+# streamed tool-call arguments, the model card's top_k 20, three reasoning-stall recoveries and, with
+# VISION=1, the engine's image prefix cache. The rest (the sampler's non-Latin token fix, reserved-token
+# filtering, the DSML quarantine, /metrics, the session trim, fork pinning) are always on. FIXES=0
+# serves with the switchable ones off: top_k 0, no stall recovery, whole tool calls, no image cache.
+FIXES=${FIXES:-1}
 ABLIT_REPO=${ABLIT_REPO:-drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated}
 ABLIT_FILE=${ABLIT_FILE:-wo_b_l10_35_1017.safetensors}
 ABLIT_LAYERS=${ABLIT_LAYERS:-10-35}                  # the layers the overlay replaces
@@ -1031,6 +1043,16 @@ PY
 # The variant's own marker, so that a switch re-cuts the weights and a repeat does not.
 variant_marker() { printf '%s\n' "$STATE/variant.$MODEL_VARIANT"; }
 
+# The weight file rank 0's engine opened, from its log, or "" when there is no log. The engine prints it
+# on its first line, as "...; weights <path>; ...". Only that line: later lines mention weights too
+# ("gathered weights for 8192-row chunks").
+running_weights() {
+  local log
+  log=$(local_path "$FLEET_SERVICE_DIR")/logs/rank.0.log
+  [ -f "$log" ] || return 0
+  head -1 "$log" | sed -n 's/.*; weights \([^;]*\).*/\1/p'
+}
+
 # The variant the weights on disk were cut from, or "" when nothing says.
 weights_variant() {
   local f
@@ -1065,9 +1087,7 @@ cmd_variant() {
     d=$(local_path "$FLEET_SERVICE_DIR")/logs
     log=$d/rank.0.log
     if [ -f "$log" ]; then
-      # The engine prints the file it opened on its first line, as "...; weights <path>; ...". Read
-      # that line only: later lines mention weights too ("gathered weights for 8192-row chunks").
-      loaded=$(head -1 "$log" | sed -n 's/.*; weights \([^;]*\).*/\1/p')
+      loaded=$(running_weights)
       if [ -n "$loaded" ]; then
         printf 'running:    %s\n' "$loaded"
         case $loaded in
@@ -1099,7 +1119,7 @@ cmd_variant() {
   fi
   # The hint is how to make the disk match what this run would serve, so it names $want, not $was.
   if [ -n "$was" ] && [ "$was" != "$want" ]; then
-    printf '\nswitch: ./deploy-switchless.sh --%s --phase weights --phase serve\n' "$want"
+    printf '\nswitch: ./deploy-switchless.sh use %s\n' "$want"
   fi
 }
 
@@ -1463,6 +1483,17 @@ serve_settings() {
   [ "$TUNED" = 1 ] && fargs+=" --prediction --max-image-rows-in-flight 40000"
   # The encoder's address: this script runs the encoder itself (vision_start), so it names it here.
   [ "$VISION" = 1 ] && fargs+=" --vision-addr 127.0.0.1:$VISION_PORT"
+  # FIXES: the switchable fixes, all on or all off. The image prefix cache is opt-in on both sides:
+  # the engine reads the variable (every rank, through --setenv), dsfront its own flag.
+  if [ "$FIXES" = 1 ]; then
+    fargs+=" --top-k 20 --stall-recoveries 3 --stream-tool-args"
+    if [ "$VISION" = 1 ]; then
+      eargs+=" --setenv DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1"
+      fargs+=" --image-prefix-cache"
+    fi
+  else
+    fargs+=" --top-k 0 --stall-recoveries 0"
+  fi
   printf '%s\n%s\n%s\n' "$addrs" "$eargs" "$fargs"
 }
 
@@ -1644,12 +1675,22 @@ phase_serve() {
   local serving=0
   if service_cmd status > /dev/null 2>&1; then serving=1; fi
   if [ "$serving" = 1 ]; then
-    local rp ra rf
+    local rp ra rf re rw ww why=
     rp=$(running_setting PORT) ra=$(running_setting ADDR) rf=$(running_setting FARGS)
-    if [ "$rp" = "$DSGB10_PORT" ] && [ "$ra" = "$addrs" ] && [ "$rf" = "$fargs" ]; then
+    re=$(running_setting EARGS)
+    # The weights are in the fleet file, not the arguments: a model switch changes only them.
+    rw=$(running_weights) ww=$(variant_weights 0)
+    if [ "$rp" != "$DSGB10_PORT" ] || [ "$ra" != "$addrs" ] || [ "$rf" != "$fargs" ]; then
+      why="it serves on ${ra:-?} port ${rp:-?} with '${rf:-}', these settings say $addrs port $DSGB10_PORT with '$fargs'"
+    elif [ "$re" != "$eargs" ]; then
+      why="the engine's arguments changed"
+    elif [ -n "$rw" ] && [ "${rw##*/}" != "${ww##*/}" ]; then
+      why="it serves ${rw##*/}, this run serves ${ww##*/} ($MODEL_VARIANT)"
+    fi
+    if [ -z "$why" ]; then
       step "already serving on $addrs port $DSGB10_PORT: not restarting"
     else
-      log "restarting: it serves on ${ra:-?} port ${rp:-?} with '${rf:-}', these settings say $addrs port $DSGB10_PORT with '$fargs'"
+      log "restarting: $why"
       service_cmd stop
       serving=0
     fi
@@ -1869,8 +1910,9 @@ instructions() {
   printf '  ./deploy-switchless.sh variant    which model variant is on disk, and which this run serves\n'
   printf '  ./deploy-switchless.sh key        the API key, as an Authorization header\n'
   printf '  ./deploy-switchless.sh key set K  adopt K as the key (share one with the other recipe)\n'
-  printf '  ./deploy-switchless.sh --abliterated --phase weights --phase serve   switch to the abliterated weights\n'
-  printf '  ./deploy-switchless.sh --official --phase weights --phase serve      ... and back to the official ones\n'
+  printf '  ./deploy-switchless.sh use abliterated   serve the abliterated model, every fix on (cuts its weights once)\n'
+  printf '  ./deploy-switchless.sh use official      ... and back to the official (normal) one\n'
+  printf '  ./deploy-switchless.sh --no-fixes restart   serve without the switchable fixes\n'
   printf '  ./deploy-switchless.sh redeploy   a new version of the recipe: fetch, rebuild, restart\n'
   printf '  ./deploy-switchless.sh redeploy --repo URL --ref BRANCH   ... from another repository\n'
   printf '  ./deploy-switchless.sh redeploy --vision           ... with the image encoder\n'
@@ -1899,7 +1941,13 @@ main() {
       --no-tuned) TUNED=0; shift ;;
       --official) MODEL_VARIANT=official; VARIANT_EXPLICIT=1; shift ;;
       --abliterated) MODEL_VARIANT=abliterated; VARIANT_EXPLICIT=1; shift ;;
-      --variant) MODEL_VARIANT=$2; VARIANT_EXPLICIT=1; shift 2 ;;
+      --variant | --model) MODEL_VARIANT=$2; VARIANT_EXPLICIT=1; shift 2 ;;
+      --fixes) FIXES=1; shift ;;
+      --no-fixes) FIXES=0; shift ;;
+      # `use MODEL`: serve that model with this run's fixes, cutting its weights if they are not there
+      use)
+        [ $# -ge 2 ] || die "usage: ./deploy-switchless.sh use official|abliterated"
+        MODEL_VARIANT=$2; VARIANT_EXPLICIT=1; CMD=use; ONLY+=(weights serve); shift 2 ;;
       --list) printf '%s\n' "${PHASES[@]}"; exit 0 ;;
       -h | --help) usage 0; exit 0 ;;
       deploy | all) CMD=deploy; shift ;;
@@ -1913,13 +1961,18 @@ main() {
   mkdir -p "$STATE"
 
   case $MODEL_VARIANT in
+    normal) MODEL_VARIANT=official ;;
     official | abliterated) ;;
-    *) die "MODEL_VARIANT='$MODEL_VARIANT' is not one this script knows (official | abliterated)" ;;
+    *) die "MODEL_VARIANT='$MODEL_VARIANT' is not one this script knows (official | normal | abliterated)" ;;
+  esac
+  case $FIXES in
+    0 | 1) ;;
+    *) die "FIXES='$FIXES' is 0 or 1" ;;
   esac
 
   if [ -n "$CMD" ]; then
     case $CMD in
-      deploy) ;;  # the phase loop below
+      deploy | use) ;;  # the phase loop below
       start) phase_serve; exit 0 ;;
       restart)
         load_fleet

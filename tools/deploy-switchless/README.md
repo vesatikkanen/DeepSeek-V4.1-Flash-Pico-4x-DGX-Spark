@@ -224,16 +224,35 @@ Agreement at <https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abli
 rank 0 (`hf auth login`, or `HF_TOKEN=hf_...` in the environment). The download is 1.0 GiB, not 475 GB.
 
 ```bash
-./tools/deploy-switchless/deploy-switchless.sh variant        # which is on disk, and which this run serves
-./tools/deploy-switchless/deploy-switchless.sh --abliterated --phase weights --phase serve
-./tools/deploy-switchless/deploy-switchless.sh --official    --phase weights --phase serve
+./tools/deploy-switchless/deploy-switchless.sh variant          # which is on disk, and which this run serves
+./tools/deploy-switchless/deploy-switchless.sh use abliterated  # the abliterated model, every fix on
+./tools/deploy-switchless/deploy-switchless.sh use official     # back to the official (normal) model
 ```
 
+`use MODEL` is `--MODEL --phase weights --phase serve`: it cuts the variant's weights if they are not on
+disk yet and restarts the service on them. Its fixes are this run's `FIXES` (on unless `--no-fixes`).
+
 The two variants are different bytes, so each gets its own weight files — `rank<r>.dsw` and
-`rank<r>-abliterated.dsw` — and switching never overwrites the other one's 72 GiB. A switch re-cuts the
-four files (about an hour) and restarts the service; the checkpoint and the overlay are downloaded once
-and reused. `--phase checkpoint` must have run first: the abliterated view is built over the official
-checkpoint.
+`rank<r>-abliterated.dsw` — and switching never overwrites the other one's 72 GiB. The first switch to a
+variant cuts its four files (about an hour); after that both sets are on disk and a switch is only a
+restart. The checkpoint and the overlay are downloaded once and reused. `--phase checkpoint` must have
+run first: the abliterated view is built over the official checkpoint.
+
+## The fixes: one switch
+
+`FIXES=1`, the default, serves with every pico-dgx-ds4 fix that has a switch; `--no-fixes` (`FIXES=0`)
+turns them all off. They are front-end arguments, so changing `FIXES` restarts the service.
+
+| Fix | `FIXES=1` | `FIXES=0` |
+| --- | --- | --- |
+| Tool-call arguments streamed as they are generated | `--stream-tool-args` | whole calls at the end |
+| The model card's sampler default | `--top-k 20` | `--top-k 0` |
+| A stall in reasoning is recovered, not ended | `--stall-recoveries 3` | `--stall-recoveries 0` |
+| Repeated images reuse their prefix (`VISION=1` only) | `DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1` on every rank, `--image-prefix-cache` | off |
+
+These are always on, whatever `FIXES` says: the sampler's fix for random non-Latin tokens,
+reserved-token filtering, the quarantine of malformed DSML, `/metrics`, the session-table trim, fork
+pinning and the RoCE GID lookup by address.
 
 ### How to be sure which variant is running
 
@@ -284,7 +303,7 @@ session store — a kept session from the other variant is never resumed against
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `MODEL_VARIANT` (`--official` / `--abliterated` / `--variant`) | `official` | which weights to cut and serve |
+| `MODEL_VARIANT` (`--official` / `--abliterated` / `--model` / `use`) | `official` | which weights to cut and serve (`normal` = `official`) |
 | `ABLIT_REPO` | `drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated` | the overlay's repository |
 | `ABLIT_FILE` | `wo_b_l10_35_1017.safetensors` | the overlay's file |
 | `ABLIT_LAYERS` | `10-35` | the layers the overlay replaces |
@@ -392,7 +411,8 @@ Every setting is an environment variable, and the ones with a flag have one.
 | `PROFILE` (`--profile`) | `max-speed` | `max-speed` or `lossless`: `start.sh`'s two profiles |
 | `LOSSLESS` | 0 | `1` drops `DSGB10_OEA` (the lossy expert re-route) |
 | `TUNED` (`--tuned` / `--no-tuned`) | 1 | the recipe's served engine and front-end settings (see below) |
-| `MODEL_VARIANT` (`--official` / `--abliterated`) | `official` | which weights to cut and serve (see above) |
+| `MODEL_VARIANT` (`--official` / `--abliterated` / `--model`) | `official` | which weights to cut and serve (see above) |
+| `FIXES` (`--fixes` / `--no-fixes`) | 1 | every switchable pico-dgx-ds4 fix on, or all off (see above) |
 | `HAIRPIN` (`--hairpin` / `--no-hairpin`) | 0 | `1` adds `DSGB10_RING_DIRECT=3` and `DSGB10_RING_RSBAL=1` for a ring with the CX7 hardware hairpin |
 | `DSGB10_PORT` | 8888 | the front-end's port (`DSGB10_PROD` follows it) |
 | `DSGB10_ADDR` | loopback + this box's LAN address | the front-end's addresses |
