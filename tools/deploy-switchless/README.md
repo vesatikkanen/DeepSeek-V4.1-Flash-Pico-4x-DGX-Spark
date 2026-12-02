@@ -416,7 +416,7 @@ Every setting is an environment variable, and the ones with a flag have one.
 | `HAIRPIN` (`--hairpin` / `--no-hairpin`) | 0 | `1` adds `DSGB10_RING_DIRECT=3` and `DSGB10_RING_RSBAL=1` for a ring with the CX7 hardware hairpin |
 | `DSGB10_PORT` | 8888 | the front-end's port (`DSGB10_PROD` follows it) |
 | `DSGB10_ADDR` | loopback + this box's LAN address | the front-end's addresses |
-| `VISION` (`--vision` / `--no-vision`) | 0 | run the image encoder beside the service |
+| `VISION` (`--vision` / `--no-vision`) | 1 | run the image encoder beside the service |
 | `VISION_IMAGE` | `dsgx10-vision:v2` | the image the encoder runs in (`vision.Dockerfile`) |
 | `VISION_MEM` | `32g` | the encoder container's memory limit (see below) |
 | `VISION_PORT` | 18950 | the encoder's port on rank 0's loopback |
@@ -473,14 +473,15 @@ and verified, up to 64 rows a step, instead of generated a token at a time. It n
 
 ## Images
 
-`VISION=1` runs the encoder ([tools/vision/vision_encoder.py](../../ds41f-4xgx10-switchless/tools/vision/vision_encoder.py),
+`VISION=1` (the default, as in pico-dgx-ds4) runs the encoder
+([tools/vision/vision_encoder.py](../../ds41f-4xgx10-switchless/tools/vision/vision_encoder.py),
 [vision.md](../../ds41f-4xgx10-switchless/docs/vision.md)) as a detached container beside the service,
 and gives the front-end `--vision-addr`. Without it dsfront refuses every image part with
 `400 image, audio and video input are not supported`.
 
 This fork's `service.sh` has no `DSGB10_VISION_CMD`, so the encoder is this script's: `vision_start`
-runs it after the service is up, and `service_stop` removes it. It is off by default; `--vision` turns
-it on.
+runs it after the service is up, and `service_stop` removes it. `--no-vision` (`VISION=0`) leaves it
+out and serves text only.
 
 The encoder runs in a container of `VISION_IMAGE`, built from
 [vision.Dockerfile](../../vision.Dockerfile) (`nvcr.io/nvidia/pytorch` plus PyAV), so nothing is built
