@@ -55,7 +55,8 @@
 # refuses every image part with "image, audio and video input are not supported". The encoder runs in a
 # container of the image VISION_IMAGE (built from vision.Dockerfile: torch, Pillow, safetensors, PyAV),
 # so nothing is built here, and costs about 1 GiB of rank 0's GPU; text requests are unaffected while it
-# is down. Off by default; `--vision` turns it on. The encoder imports the checkpoint's own
+# is down. On by default, as in pico-dgx-ds4, so that one command serves the same thing in both;
+# `--no-vision` leaves it out. The encoder imports the checkpoint's own
 # inference/vision.py and inference/image_processor.py, so the checkpoint phase fetches them (a few KB)
 # even into a checkpoint that is already on disk. VISION_MEM (32g) is the container's memory limit, and
 # on a GB10 the GPU's memory is host memory, so it caps the encoder's GPU memory too: a smaller limit
@@ -177,7 +178,7 @@ DSGB10_PORT=${DSGB10_PORT:-8888}                     # 8888 is the recipe's prod
 if [ "$DSGB10_PORT" = 8888 ]; then DSGB10_PROD=${DSGB10_PROD:-1}; else DSGB10_PROD=${DSGB10_PROD:-0}; fi
 MODEL_NAME=${MODEL_NAME:-DeepSeek-V4.1-Flash-1017}
 ENCODING=${ENCODING:-1017}                           # dsfront's chat encoding: 1017 or v4.1
-VISION=${VISION:-0}                                  # 1: run the image encoder beside the service
+VISION=${VISION:-1}                                  # 1: run the image encoder beside the service
 VISION_IMAGE=${VISION_IMAGE:-dsgx10-vision:v2}       # the image the encoder runs in (vision.Dockerfile)
 VISION_PORT=${VISION_PORT:-18950}                    # the encoder's port on rank 0's loopback
 VISION_MAX_IMAGES=${VISION_MAX_IMAGES:-100}          # the encoder's --max-images
@@ -1573,8 +1574,11 @@ vision_preflight() {
   [ "$VISION" = 1 ] || return 0
   command -v docker > /dev/null || die "VISION=1 needs docker (the encoder runs in $VISION_IMAGE)"
   if ! docker image inspect "$VISION_IMAGE" > /dev/null 2>&1; then
+    # A local tag (dsgx10-vision:v2, from vision.Dockerfile) is not in any registry: say how to build
+    # it rather than fail a pull that cannot succeed.
     log "pulling $VISION_IMAGE (13.55 GB, once; the encoder runs in it)"
-    docker pull "$VISION_IMAGE" || die "could not pull $VISION_IMAGE (set VISION_IMAGE, or VISION=0 for text only)"
+    docker pull "$VISION_IMAGE" ||
+      die "no image $VISION_IMAGE: build it (docker build -f vision.Dockerfile -t $VISION_IMAGE .), set VISION_IMAGE, or VISION=0 for text only"
     step "pulled $VISION_IMAGE"
   fi
   local out
@@ -1915,7 +1919,7 @@ instructions() {
   printf '  ./deploy-switchless.sh --no-fixes restart   serve without the switchable fixes\n'
   printf '  ./deploy-switchless.sh redeploy   a new version of the recipe: fetch, rebuild, restart\n'
   printf '  ./deploy-switchless.sh redeploy --repo URL --ref BRANCH   ... from another repository\n'
-  printf '  ./deploy-switchless.sh redeploy --vision           ... with the image encoder\n'
+  printf '  ./deploy-switchless.sh redeploy --no-vision        ... without the image encoder (text only)\n'
   printf '  ./deploy-switchless.sh redeploy --no-tuned         ... with the plain engine arguments\n'
   printf '\n'
 }
