@@ -702,8 +702,19 @@ int main(int argc, char** argv) {
     // stop checks out (state_kept_check) with the same generation, and its file fits every offer, every
     // rank opens that file as it is; anything else starts clean and removes the kept files, as does
     // --keep-gib 0 (nothing kept, nothing taken back).
-    const bool disk = a.disk_gib > 0 && !in_git_tree(disk_dir);
-    if (a.disk_gib > 0 && !disk) std::printf("rank %d: no disk tier: %s is in a git tree\n", a.rank, disk_dir.c_str());
+    // The tier is one decision for the ring, so the eligibility vote comes first: a rank whose
+    // directory is unusable (in a git tree) turns the tier off everywhere rather than skipping the
+    // collectives below, which would shift every later allgather by one.
+    const int32_t usable = a.disk_gib > 0 && !in_git_tree(disk_dir) ? 1 : 0;
+    int32_t usable_all[4] = {};
+    ring.allgather_host(&usable, usable_all, sizeof usable);
+    const bool disk = a.disk_gib > 0 && std::all_of(usable_all, usable_all + 4, [](int32_t v) { return v == 1; });
+    if (a.disk_gib > 0 && !disk) {
+      std::printf("rank %d: no disk tier:", a.rank);
+      for (int r = 0; r < 4; ++r)
+        if (!usable_all[r]) std::printf(" rank %d's %s is in a git tree;", r, disk_dir.c_str());
+      std::printf("\n");
+    }
     if (disk) {
       const uint64_t fr = spill_free(disk_dir, disk_base), margin = 32ull << 30;
       size_t kbytes = 0;
@@ -776,6 +787,13 @@ int main(int argc, char** argv) {
       std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
     }
   }
+  // Every rank enters configure: it holds all-rank collectives, so it must run before
+  // ranks 1-3 leave for follow().
+  durable::Config durable_images;
+  if (a.mode == "serve") try {
+    durable_images = durable::configure(m, ring, a.rank, disk_dir, disk_tag,
+        [&] { return run_id(a); }, [&] { return !in_git_tree(disk_dir); });
+  } catch (const std::exception& e) { die("ordinary durable startup refused: %s", e.what()); }
   ring.barrier();
   pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
@@ -789,11 +807,6 @@ int main(int argc, char** argv) {
 
   if (a.mode == "serve") {
     ServeOptions so;
-    durable::Config durable_images;
-    try {
-      durable_images = durable::configure(m, ring, a.rank, disk_dir, disk_tag,
-          [&] { return run_id(a); }, [&] { return !in_git_tree(disk_dir); });
-    } catch (const std::exception& e) { die("ordinary durable startup refused: %s", e.what()); }
     so.durable_image_dir = durable_images.directory;
     so.durable_image_namespace = durable_images.namespace_id;
     so.durable_image_bytes = durable_images.bytes;

@@ -151,6 +151,10 @@ VISION_NAME=${VISION_NAME:-dsgx10-vision}            # the encoder's container n
 INSTALL_DEPS=${INSTALL_DEPS:-0}                      # 1: apt-get the build dependencies (needs sudo)
 NET_APPLY=${NET_APPLY:-0}                            # 1: --phase net adds the links' addresses (sudo); either way it writes netplan files
 REDEPLOY=${REDEPLOY:-0}                              # 1: fetch the recipe, rebuild, restart (see redeploy)
+# The session store's disk tier (spill) and the kept sessions live here. The engine refuses a directory
+# inside a git tree, and $WORK is inside the clone, so the default is outside it: ~/dsgb10/spill. Set
+# SPILL_BASE to a path on a big disk, or to "" to keep it under $WORK and run without a disk tier.
+SPILL_BASE=${SPILL_BASE-$HOME}
 
 STATE=$WORK/.state
 SRC=$REPO/$SRC_SUB
@@ -162,6 +166,16 @@ case $WORK in
   "$HOME"/*) FLEET_BASE="~/${WORK#"$HOME"/}" ;;
   *) FLEET_BASE=$WORK ;;
 esac
+# The spill directory's base, written the same way. Empty SPILL_BASE: under $WORK (no disk tier).
+if [ -z "$SPILL_BASE" ]; then
+  SPILL_FLEET_BASE=$FLEET_BASE
+else
+  case $SPILL_BASE in
+    "$HOME") SPILL_FLEET_BASE='~' ;;
+    "$HOME"/*) SPILL_FLEET_BASE="~/${SPILL_BASE#"$HOME"/}" ;;
+    *) SPILL_FLEET_BASE=$SPILL_BASE ;;
+  esac
+fi
 # ---------------------------------------------------------------- output
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -271,7 +285,7 @@ RANK0_WEIGHTS=$FLEET_BASE/dsgb10/weights/rank0.dsw
 RANK0_HASHMAP=$FLEET_BASE/dsgb10/engram/engram_hashmap.bin
 RANK0_ENGRAM=$FLEET_BASE/dsgb10/engram
 RANK0_ENGRAM_READ_BATCH=1
-RANK0_SPILL=$FLEET_BASE/dsgb10/spill
+RANK0_SPILL=$SPILL_FLEET_BASE/dsgb10/spill
 
 # Rank 1 (an ASUS Ascent GX10)
 RANK1_NAME=qspark02
@@ -285,7 +299,7 @@ RANK1_WEIGHTS=$FLEET_BASE/dsgb10/weights/rank1.dsw
 RANK1_HASHMAP=$FLEET_BASE/dsgb10/engram/engram_hashmap.bin
 RANK1_ENGRAM=$FLEET_BASE/dsgb10/engram
 RANK1_ENGRAM_READ_BATCH=1
-RANK1_SPILL=$FLEET_BASE/dsgb10/spill
+RANK1_SPILL=$SPILL_FLEET_BASE/dsgb10/spill
 
 # Rank 2 (an NVIDIA DGX Spark)
 RANK2_NAME=qspark03
@@ -299,7 +313,7 @@ RANK2_WEIGHTS=$FLEET_BASE/dsgb10/weights/rank2.dsw
 RANK2_HASHMAP=$FLEET_BASE/dsgb10/engram/engram_hashmap.bin
 RANK2_ENGRAM=$FLEET_BASE/dsgb10/engram
 RANK2_ENGRAM_READ_BATCH=8
-RANK2_SPILL=$FLEET_BASE/dsgb10/spill
+RANK2_SPILL=$SPILL_FLEET_BASE/dsgb10/spill
 
 # Rank 3 (an NVIDIA DGX Spark)
 RANK3_NAME=qspark04
@@ -313,7 +327,7 @@ RANK3_WEIGHTS=$FLEET_BASE/dsgb10/weights/rank3.dsw
 RANK3_HASHMAP=$FLEET_BASE/dsgb10/engram/engram_hashmap.bin
 RANK3_ENGRAM=$FLEET_BASE/dsgb10/engram
 RANK3_ENGRAM_READ_BATCH=8
-RANK3_SPILL=$FLEET_BASE/dsgb10/spill
+RANK3_SPILL=$SPILL_FLEET_BASE/dsgb10/spill
 EOF
   log "fleet file: wrote $FLEET (edit it, then re-run with --force --phase fleet)"
   log "the template is one particular ring: check its hostnames and addresses before going on"
