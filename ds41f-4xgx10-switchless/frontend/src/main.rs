@@ -26,6 +26,8 @@ fn usage() -> ! {
       --prediction-max N        the most prediction tokens sent: 65536
       --temperature T --top-p P sampling defaults: 1.0 and 0.95
       --no-loop-guard           do not stop repetition loops
+    --stall-recoveries N      how many times a stall in reasoning is recovered by closing the think
+    block and continuing, instead of ending the request: 3 (0 restores the old behaviour)
       --dump-dir DIR            write each request, prompt and ids to DIR, and at its end the output's
                                 ids (N.out.json; debugging and bench traces)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
@@ -139,6 +141,7 @@ fn serve(args: &[String]) {
         thinking_reserve: parse_opt(args, "--thinking-reserve", 0u32),
         thinking_reserve_min: parse_opt(args, "--thinking-reserve-min", 2048u32),
         loop_guard: if args.iter().any(|a| a == "--no-loop-guard") { None } else { Some(Default::default()) },
+    stall_recoveries: parse_opt(args, "--stall-recoveries", 3u32),
         tokenize_threads: parse_opt(args, "--tokenize-threads", 8usize).max(1),
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", 600u64)),
