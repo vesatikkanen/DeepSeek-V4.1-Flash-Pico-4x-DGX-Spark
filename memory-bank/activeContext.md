@@ -1,0 +1,132 @@
+# Active Context
+
+## Upstream port: bonellisystems Wave 12/13 (analysed 2026-12-06, nothing implemented)
+
+`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` has moved past our merge base
+`c870ce4` (the Wave 11 release):
+
+- `main` = `3448989` (Wave 12, 8 commits): Gumbel `+INF` fix, `CERT=2` Gumbel-max head,
+  KV-cached thinking reserve, DSML parser hardening, R5-A@300 recurrent-depth looping,
+  pico-dream, adaptive wide-MoE / draft tuning.
+- `wave13` = `4bd46d4` (2 commits): cubit v5 SASS optimiser, MXFP4 V2b, R4-2CTA mHC,
+  V3 attn32, FP8 L2 swizzle, vectorised `act_quant`.
+
+Our `port/our-fixes` is 31 commits past the same base, so this is a merge of disjoint work,
+not a rebase. Files both sides edited (conflicts expected): `engine/server/serve.cpp`,
+`engine/server/cmd.{cpp,h}`, `engine/server/main.cpp`, `engine/model/{model.cu,model.h,impl.h,
+sample.cu,spec.cu,prefill.cu,CMakeLists.txt}`, `engine/dspark/dspark.cu`,
+`engine/kernels/dsk.h`, `frontend/src/{server.rs,session.rs,main.rs,encoding.rs,protocol.rs}`,
+`start.sh`.
+
+Planned phases (value/risk order; details in the session's analysis):
+
+1. Cheap correctness/parity fixes: Gumbel `+INF` unification, `gemm_bf16x_head` M<=640,
+   `--spec-row-ms` 6-or-8, `DSGB10_DRAFT_MAXB` bound, `moe_prefill_shout`, DSML parser
+   hardening + `in_reasoning()`.
+2. Serving features: thinking reserve, `-loop` alias + `FLAG_LOOP`/`kCmdLoop`/`LoopScope`/
+   `plan_fresh`, R5-A@300 `loop.{h,cu}` + model hooks, `DSGB10_THINK_OEA`,
+   `DSGB10_WIDE_WOA_FP8`/`WIDE_ATTN_PIPE_MIN`, `WIDE_MOE_BM=auto`/`DRAFT_WIDE_ND`,
+   `CERT=2` Gumbel-max.
+3. Deployment: `cfmlp_wave12.bin`, flag mapping in `deploy-switchless.sh`, `dreaming/`,
+   `tools/wave12_gate.py`.
+4. Wave 13 kernels, benchmark-gated: vectorised `act_quant`/`e4m3x4_hw`, MXFP4 V2b,
+   R4-2CTA mHC, V3 attn32, FP8 L2 swizzle, `cubit_sass_opt.py`.
+
+Open decisions: adopt upstream's 32-bit Gumbel formula (changes sampled tokens for a seed)
+vs. keep our endpoint clamp; whether to ship the `-loop` alias (needs the R5-A@300 adapter);
+whether `start.sh` stays the upstream reference or is mirrored into `deploy-switchless.sh`;
+whether Wave 13 lands before Wave 12 is benchmarked on our ring.
+
+### Rebase feasibility: measured, not guessed (2026-12-06)
+
+A trial `git rebase --onto bonelli/main c870ce4` of all 31 commits was run in a throwaway
+worktree and then discarded. Result: **the rebase is feasible but is not a clean replay.**
+
+- 31 commits replayed; **9 stopped on conflicts**, 22 applied cleanly.
+- Conflict sites, in order: `model/CMakeLists.txt` + `model/sample.cu` (Gumbel), `frontend/src/
+  server.rs` (session trim vs. loop/thinking-reserve), `frontend/src/encoding.rs` (our lenient
+  DSML matchers vs. upstream's `fail(&str)` signature), `frontend/src/main.rs` +
+  `protocol.rs` (flag bits), `dspark.cu` (Gumbel), `start.sh` (frontend args), `serve.cpp`
+  (no-slot wait vs. loop-mode gate), `server.rs` again (cancelled-session `finish_session`).
+- **Hard blocker found: flag-bit collision.** We allocate `FLAG_IMAGE_CACHE = 64` and
+  `FLAG_DURABLE_IMAGE_CACHE = 128` (`frontend/src/protocol.rs`, mirrored by
+  `engine/server/image_prefix.h` `kFlagCache`/`kFlagDurable`). Upstream allocates
+  `FLAG_LOOP = 64` and `kFlagLoop = 64`. A naive merge silently makes every image-cache
+  request look like a loop request and vice versa. One side must move; the wire protocol is
+  shared by engine and frontend, so both must move together.
+- **Second blocker: Gumbel formula divergence.** Upstream's `unit_f32`/`gumbel_noise` (23-bit,
+  `log1p`) and our `sample_unit` (24-bit, endpoint clamp) are different functions. `CERT=2`
+  pruning is only sound if the cert kernels and the sampler use the *same* noise. Porting
+  `CERT=2` without unifying the noise produces a bound that prunes the wrong rows.
+- After resolution the tree compiles to the same 17 pre-existing Unix-only errors as the
+  untouched branch (`std::os::unix`, `tokio::net::UnixStream`, `Permissions::from_mode`,
+  `Metadata::uid`/`mode`, `FileType::is_socket`) — i.e. no new breakage, but also no
+  Windows-side verification of the merged logic. Real validation needs the Linux ring.
+- Feature-presence audit after the trial: upstream's `loop_mode`, `thinking_reserve`,
+  `FLAG_LOOP`, `plan_fresh`, `metrics_body`, `in_reasoning`, `gumbel_noise`, `kCmdLoop`,
+  `LoopScope`, `moe_prefill_shout`, `WIDE_MOE_BM`, `DRAFT_WIDE_ND`, `THINK_OEA`,
+  `WIDE_WOA_FP8`, `WIDE_ATTN_PIPE_MIN` and our `sample_unit`, `durable_image`,
+  `image_prefix`, `interleave_pct`, `trim_to`, `no_slot`, `table_sessions`, `reasoning_stall`,
+  `loop_guard`, `JsonFenceFilter` all survive. Nothing was silently dropped.
+
+Conclusion: the plan is sound, but it must be a **rebase with a protocol-bit decision made
+first**, not a mechanical replay. Recommended order: (1) decide the flag-bit layout and the
+Gumbel formula, (2) rebase, (3) resolve the 9 conflicts with those decisions in hand, (4) build
+and test on the ring.
+
+## Current focus
+
+**Vision prefix caching is not happening: every image request is cold.** (Paused while the
+upstream Wave 12/13 port above is analysed; nothing implemented yet.)
+
+Observed (user-provided engine log):
+
+```
+serve: req 54 restart: no base named, and this engine does not hold the session; reused 0 (cold)
+serve: req 54 images: 3 of 3 spans, 1872 rows, sent to every rank in 216.9 ms
+serve: req 54 session 0006b11ef8200001: prompt 336230, reused 0 (cold), prefill 23542.4 ms (14282 tok/s)
+...
+serve: req 56 restart: no base named, and this engine does not hold the session; reused 0 (cold)
+serve: req 56 session 0006b11ef8200001: prompt 337599, reused 0 (cold), prefill 23687.6 ms (14252 tok/s)
+```
+
+The same session id is cold on consecutive turns, while a text session in the same log reuses
+correctly (`req 55 restart: a fork of 0006b11ef8200006: common prefix 125863 ids; reused 124928
+(snapshot)`). So the image path loses the engine's session state between turns.
+
+## Plan (multi-step; persisted before implementation)
+
+Goal: make an image request reuse the engine state of the previous turn of the same session, and
+keep the image session alive between turns, without weakening the collision-free image matching.
+
+1. **[in progress] Reproduce the decision path in code and identify the exact gate that drops the
+   session.** Files: `ds41f-4xgx10-switchless/engine/server/serve.cpp`
+   (`image_cache_enabled`, `finish`, `go`, `prune_images`),
+   `ds41f-4xgx10-switchless/frontend/src/session.rs` (`plan_images`),
+   `ds41f-4xgx10-switchless/frontend/src/server.rs` (`start_images`, `finish_session`),
+   `tools/deploy-switchless/deploy-switchless.sh` (flags/env actually passed).
+   Verification: a written trace of which condition is false for the logged requests.
+
+2. **[pending] Fix the gate(s) so an image session is kept and matched.** Expected candidates:
+   the `base_session_id == 0` requirement in `image_cache_enabled`, the `S->image` /
+   `image_cache_enabled` branch in `finish()` that releases the session, and the front-end's
+   in-place vs fork decision in `plan_images`.
+   Verification: unit tests in `frontend/src/session.rs` and, if present, engine tests.
+
+3. **[pending] Verify the reuse actually happens end to end.** Check that the second turn of an image
+   session logs `reused <n>` and a prefill proportional to the new tokens, and that a changed image
+   still starts cold.
+   Verification: log lines from a live run, or the closest available test harness.
+
+4. **[pending] Update documentation.** `ds41f-4xgx10-switchless/docs/vision.md` ("Not done (v1): no
+   prefix reuse for image turns") and `docs/engine.md` if the session-keeping rules change.
+
+## Decisions
+
+- Keep the collision-free `(start, rows, hash)` matching as the only reuse criterion; never reuse
+  across a differing image.
+- Do not change text-only behaviour.
+
+## Next step
+
+Step 1: read the exact gate conditions and the deploy flags, and record which one fails.

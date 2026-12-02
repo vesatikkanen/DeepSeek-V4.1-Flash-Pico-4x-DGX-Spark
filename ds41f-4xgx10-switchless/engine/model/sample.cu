@@ -10,6 +10,7 @@
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
 #include "model/ops.h"
+#include "model/sample_rng.h"
 #include "model/spec_batch.h"
 
 namespace model::ops {

@@ -8,7 +8,7 @@
 use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode, ToolPrefill};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
-use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
+use crate::guard::{LoopGuard, ReasoningStall, StopMatcher, LINE_WINDOW_TOKENS};
 use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::SessionTable;
@@ -1210,6 +1210,9 @@ struct Gen {
     gen_bytes: Vec<u8>,
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
+    /// A stall in reasoning: short lines that only announce an action, with nothing said between
+    /// them. Only for a request that offers tools, since a call is the progress a stall never makes.
+    reasoning_stall: Option<ReasoningStall>,
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
@@ -1273,10 +1276,26 @@ impl Gen {
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
                         let (pass, hit) = self.stopper.push(&text);
+                        let before = out.len();
                         self.parser.push(&pass, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
+                        } else if let Some(guard) = &mut self.reasoning_stall {
+                            let mut stalled = false;
+                            for d in &out[before..] {
+                                match d {
+                                    Delta::Reasoning(text) => stalled |= guard.push(text),
+                                    // a call is the progress a stall never makes
+                                    Delta::ToolCall(..) => guard.reset(),
+                                    _ => {}
+                                }
+                            }
+                            if stalled {
+                                eprintln!("req {}: repeated reasoning intentions after {} tokens", self.req_id, self.ids.len());
+                                self.stopped = Some(Finish::Stop);
+                                self.app.engine.cancel(self.req_id);
+                            }
                         }
                     }
                     if self.stopped.is_none() {
@@ -1630,6 +1649,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
+        reasoning_stall: (app.cfg.loop_guard.is_some() && p.tools).then(ReasoningStall::default),
         done: false,
         t0: Instant::now(),
         first_token: None,
@@ -1840,6 +1860,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
+        reasoning_stall: (app.cfg.loop_guard.is_some() && p.tools).then(ReasoningStall::default),
         done: false,
         t0: Instant::now(),
         first_token: None,

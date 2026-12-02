@@ -240,6 +240,42 @@ Thinking options, 100-image requests and video input are pull requests #4, #5 an
 maintainer commits on top. The engine, kernels, RoCE ring and drafter are Andy Shu's dsgx10 (MIT); `DSGB10_PF_TUNE`
 switches on tunings that upstream built. The `prediction` field follows OpenAI's predicted-outputs shape.
 
+## v2.7 Two defects fixed: random non-Latin tokens, and a stall in reasoning
+
+Both were reproduced on the ring and are fixed here.
+
+### Random Chinese and Cyrillic characters in otherwise coherent text
+
+`unit()` in `engine/model/sample.cu` computed `((float)(h >> 40) + 0.5f) / 16777216`, whose largest bin rounds to
+exactly `1.0` in float32 (`16777215 + 0.5` is a tie rounded up). Gumbel-max then evaluates `-log(-log(1)) = +inf`, so
+an arbitrary vocabulary token wins regardless of its logit. Gumbel-max draws one uniform per vocabulary id per
+generated token, so the chance is 0.77 % per token: 54 % per 100-token answer and 98 % per 500-token answer. That is
+the "Chinese characters once every some chapters" symptom.
+
+`sample_unit()` (`engine/model/sample_rng.h`) clamps only that endpoint to `0x1.fffffep-1f`. Every other bin stays
+bit-identical and greedy sampling is untouched. `engine/model/tests/sample_rng_test.cpp` checks all 16,777,216 bins:
+exactly one legacy closed bin, exactly one changed bin, the lower 40 hash bits invariant, and the legacy
+impossible-token win reproduced and then rejected.
+
+### A stall in reasoning that ran to `max_tokens`
+
+An agentic client reported a loop after a tool call that never came. The model never emitted the call: it wrote
+short lines that only announce an intention to act — `Let me read the docs.`, `OK.`, `Writing.`, `Go.` — for the rest
+of the budget. `LoopGuard` saw none of it: the n-gram rule needs `repeats` (4) identical consecutive n-grams of
+`ngram` (32) or more tokens and the stall has no exact period; the line rule needs a line of at least `line_min` (16)
+characters and the stall's lines are 3 to 13.
+
+Two rules now catch it, both in `frontend/src/guard.rs`:
+
+| rule | what it does | default |
+|---|---|---|
+| `short_lines` / `short_distinct` | a run of 24 non-empty lines, each shorter than `line_min` and drawn from at most 6 different texts, is a loop | on |
+| `ReasoningStall` | a window of 16 reasoning lines, none of them substantive (40 characters), of which at least 12 only announce an action, is a stall | on, for a request that offers tools |
+
+`ReasoningStall` examines reasoning only, and a tool call resets it, because a call is the progress a stall never
+makes. A bounded line buffer makes the result independent of token and engine batch boundaries. A detected stall
+cancels the request and reports it, as the other loop guards do. All of them remain disabled by `--no-loop-guard`.
+
 ---
 
 # v1 (public before 2026-11-19)
