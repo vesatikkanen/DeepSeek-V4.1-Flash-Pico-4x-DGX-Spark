@@ -417,7 +417,7 @@ Every setting is an environment variable, and the ones with a flag have one.
 | `DSGB10_PORT` | 8888 | the front-end's port (`DSGB10_PROD` follows it) |
 | `DSGB10_ADDR` | loopback + this box's LAN address | the front-end's addresses |
 | `VISION` (`--vision` / `--no-vision`) | 1 | run the image encoder beside the service |
-| `VISION_IMAGE` | `dsgx10-vision:v2` | the image the encoder runs in (`vision.Dockerfile`) |
+| `VISION_IMAGE` | `lmsysorg/sglang:dev-dsv41` | the image the encoder runs in (torch, Pillow, safetensors, PyAV) |
 | `VISION_MEM` | `32g` | the encoder container's memory limit (see below) |
 | `VISION_PORT` | 18950 | the encoder's port on rank 0's loopback |
 | `VISION_MAX_IMAGES` / `VISION_MAX_ROWS` | 100 / 40000 | the encoder's `--max-images` / `--max-rows` |
@@ -483,9 +483,9 @@ This fork's `service.sh` has no `DSGB10_VISION_CMD`, so the encoder is this scri
 runs it after the service is up, and `service_stop` removes it. `--no-vision` (`VISION=0`) leaves it
 out and serves text only.
 
-The encoder runs in a container of `VISION_IMAGE`, built from
-[vision.Dockerfile](../../vision.Dockerfile) (`nvcr.io/nvidia/pytorch` plus PyAV), so nothing is built
-here. Two things about it are worth knowing:
+The encoder runs in a container of `VISION_IMAGE`, a public image with torch, Pillow, safetensors and
+PyAV (`lmsysorg/sglang:dev-dsv41`, the one pico-dgx-ds4 uses), so nothing is built here. Two things
+about it are worth knowing:
 
 - **`VISION_MEM` caps the encoder's GPU memory.** On a GB10 the GPU's memory *is* host memory (unified
   LPDDR), so a CUDA allocation is a page of the container's cgroup and `--memory` limits it. A limit
