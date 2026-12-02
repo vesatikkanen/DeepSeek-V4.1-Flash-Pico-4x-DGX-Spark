@@ -42,7 +42,10 @@
 //                /tmp/dsgb10-engine.sock): sessions with exact prefix reuse (--snap-every positions
 //                between window snapshots, thinned with the distance from a session's end unless
 //                --snap-all; saved state in a pool reserved at startup: the smallest
-//                rank's free memory less --session-margin-gib, at most --session-gib; LRU, the evicted
+//                rank's free memory less --session-margin-gib, at most --session-gib.
+//                --min-session-mib N: fail startup below N MiB of reserved state capacity.
+//                --keep-early-snapshot: keep the window at four snapshot intervals for early forks.
+//                LRU, the evicted
 //                spilled to a file of --disk-gib (default 32; 0: none) in --disk-dir (default the
 //                fleet file's RANK<r>_SPILL), prefill in
 //                chunks of --prefill-rows (default 8192 with CED, else 4096 as in the other modes),
@@ -127,6 +130,7 @@
 #include "engram/engram.h"
 #include "model/model.h"
 #include "server/cmd.h"
+#include "server/durable_config.h"
 #include "server/golden.h"
 #include "server/serve.h"
 #include "weights/loader.h"
@@ -291,6 +295,8 @@ struct Args {
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
   double keep_gib = 0, keep_days = 7;  // kept sessions: written at a planned stop, at most; their age
+  size_t min_session_mib = 0;
+  bool keep_early_snapshot = false;
   int snap_every = 1024, small_rows = 8;
   int slots = 1, slot = 0;
   int big_slots = 0;  // --big-slots B: slots [0, B) hold --max-ctx, the others --max-ctx / 8 (model::Options::big_slots)  // session slots (model::Options::slots); the golden modes' slot
@@ -383,6 +389,14 @@ Args parse(int argc, char** argv) {
     else if (s == "--disk-tag") a.disk_tag = val();
     else if (s == "--keep-gib") a.keep_gib = std::atof(val().c_str());
     else if (s == "--keep-days") a.keep_days = std::atof(val().c_str());
+    else if (s == "--min-session-mib") {
+      const std::string mib = val();
+      const auto amount = std::strtoull(mib.c_str(), nullptr, 10);
+      if (mib.empty() || mib.find_first_not_of("0123456789") != std::string::npos || amount > (SIZE_MAX >> 20))
+        die("--min-session-mib requires a nonnegative integer MiB count");
+      a.min_session_mib = (size_t)amount;
+    }
+    else if (s == "--keep-early-snapshot") a.keep_early_snapshot = true;
     else if (s == "--snap-every") a.snap_every = std::atoi(val().c_str());
     else if (s == "--slots") a.slots = std::atoi(val().c_str());
     else if (s == "--big-slots") a.big_slots = std::atoi(val().c_str());
@@ -451,6 +465,8 @@ Args parse(int argc, char** argv) {
   if (a.disk_tag.size() > 32 || a.disk_tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
+  if ((a.min_session_mib || a.keep_early_snapshot) && a.mode != "serve")
+    die("--min-session-mib and --keep-early-snapshot require --mode serve");
   if (a.slice < 0) die("--slice must be >= 0");
   // this box's rank and files: the fleet file's, unless given
   const comm::Fleet& fl = comm::fleet(a.fleet);
@@ -742,7 +758,24 @@ int main(int argc, char** argv) {
     ring.allgather_host(mine, all, sizeof mine);
     uint64_t pool = (uint64_t)(a.session_gib * gib);
     for (const auto& r : all) pool = std::min(pool, r[2]);
+    const size_t minimum = a.min_session_mib << 20;
+    if (pool < minimum)
+      die("session store: common offer %.1f MiB is below --min-session-mib %zu", pool / 1048576.0, a.min_session_mib);
     m.state_reserve(pool);
+    if (a.min_session_mib != 0) {
+      CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
+      const uint64_t post[3] = {m.state_capacity(), dfree, mem_available()};
+      ring.allgather_host(post, all, sizeof post);
+      if (a.rank == 0) {
+        std::printf("session store reserved / free device / available host, ranks 0-3:");
+        for (const auto& r : all)
+          std::printf(" %.2f / %.2f / %.2f", r[0] / gib, r[1] / gib, r[2] / gib);
+        std::printf(" GiB\n");
+      }
+      for (int r = 0; r < 4; ++r)
+        if (all[r][0] < minimum || all[r][1] < margin || all[r][2] < margin + cache)
+          die("session store: rank %d missed the reserved-cache or post-allocation memory requirement", r);
+    }
     if (a.rank == 0) {
       std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "
                   "it, ranks 0-3:", m.state_capacity() / gib, a.session_gib);
@@ -763,6 +796,15 @@ int main(int argc, char** argv) {
 
   if (a.mode == "serve") {
     ServeOptions so;
+    durable::Config durable_images;
+    try {
+      durable_images = durable::configure(m, ring, a.rank, disk_dir, disk_tag,
+          [&] { return run_id(a); }, [&] { return !in_git_tree(disk_dir); });
+    } catch (const std::exception& e) { die("ordinary durable startup refused: %s", e.what()); }
+    so.durable_image_dir = durable_images.directory;
+    so.durable_image_namespace = durable_images.namespace_id;
+    so.durable_image_bytes = durable_images.bytes;
+    so.keep_early_snapshot = a.keep_early_snapshot;
     so.socket = a.socket;
     so.max_ctx = a.max_ctx;
     so.prefill_rows = a.prefill_rows;

@@ -78,6 +78,8 @@
 #include "model/nvtx.h"
 #include "common/frontend_protocol.h"
 #include "common/keepfile.h"
+#include "server/durable_images.h"
+#include "server/image_prefix.h"
 
 namespace srv {
 namespace {
@@ -382,11 +384,17 @@ struct Session {
   // snapshot's from end_dec_lo on; window snapshots holding the encoder layers' rings only
   int dec_lo = 0, end_dec_lo = 0;
   std::vector<int> enc_snaps;
-  std::vector<fe::ImageSpan> img_spans;  // Wave 11E: image spans in hist for collision-free vision prefix reuse
   double t_used = 0;  // unix time of its last request (kept sessions age out by it)
   // WARM (DSGB10_REUSE_EXACT): positions [0, pf) of the history hold what the prefill path computed (a cold
   // prefill's bits); from pf on they are the decode step's (generated tokens, a step of prompt rows)
   int pf = 0;
+  int durable_prompt = 0;  // completed ordinary request awaiting an idle checkpoint write
+  bool image = false; // image sessions never enter the general spill/keep files
+  std::weak_ptr<Conn> image_owner;
+  std::vector<fe::ImageSpan> image_spans;
+  std::vector<uint16_t> image_rows;
+  double image_used = 0;
+  bool ordinary_text = false;  // kept-session indexes do not record lineage
 };
 
 // WARM: DSGB10_REUSE_EXACT=L (default 0: as before).
@@ -533,7 +541,10 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
 class Server {
  public:
   Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
-      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {}
+      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {
+    if (!o.durable_image_dir.empty() && !durable_.open(o, m_, ring_))
+      die("serve: cannot open ordinary image checkpoint index");
+  }
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
   // one is there), then the front-end's frames, then a run of the requests decoding (run).
@@ -602,6 +613,16 @@ class Server {
     uint64_t coalesced_req = 0;
     while (!g_stop) {
       sweep();
+      // A disk write never starts ahead of queued work or while peers decode.
+      if (durable_.enabled() && flying_.empty() && ready_.empty() && wait_.empty() && !io_.submit_waiting())
+        publish_image();
+      if (ordinary_image_cache_enabled()) {
+        const double now = now_s();
+        if (now >= next_image_prune_) {
+          prune_images();
+          next_image_prune_ = now + 30.0;
+        }
+      }
       if (bp.first > 0) drain_io();
       if (bp.first > 0) {
         while (!wait_.empty() && pick_slot({}, need_clamped(wait_.front())) >= 0) {
@@ -765,7 +786,7 @@ class Server {
     std::vector<std::pair<uint64_t, uint64_t>> ram;  // (used, id): the sessions in device memory
     int old = 0, before = 0;
     for (auto it = sess_.begin(); it != sess_.end();) {
-      if (wall - it->second.t_used > o_.keep_age_s || !it->second.img_spans.empty()) {
+      if (wall - it->second.t_used > o_.keep_age_s || !it->second.image_spans.empty()) {
         v.push_back({kStFree, it->second.h, 0, 0});
         it = sess_.erase(it);
         ++old;
@@ -886,6 +907,91 @@ class Server {
           break;
         }
   }
+  // The image cache belongs to one live opted-in frontend connection. Its
+  // completed sessions are immutable, so active requests always fork.
+  void prune_images() {
+    std::vector<uint64_t> drop;
+    std::vector<std::pair<double, uint64_t>> active;
+    size_t bytes = 0;
+    const double now = now_s();
+    for (const auto& [id, s] : sess_) {
+      if (s.image_spans.empty()) continue;
+      const auto owner = s.image_owner.lock();
+      if (!owner || owner->dead || image_prefix::expired(now, s.image_used)) {
+        drop.push_back(id);
+      } else {
+        active.emplace_back(s.image_used, id);
+        bytes += s.image_rows.capacity() * sizeof(uint16_t);
+      }
+    }
+    if (!image_prefix::within_budget(active.size(), bytes)) {
+      std::sort(active.begin(), active.end());
+      size_t i = 0;
+      while (!image_prefix::within_budget(active.size() - i, bytes)) {
+        const uint64_t id = active[i++].second;
+        drop.push_back(id);
+        bytes -= sess_.at(id).image_rows.capacity() * sizeof(uint16_t);
+      }
+    }
+    for (const uint64_t id : drop) release(id);
+  }
+  static bool ordinary_image_cache_enabled() {
+    static const bool enabled = [] {
+      const char* opt_in = std::getenv("DSGB10_ORDINARY_IMAGE_PREFIX_CACHE");
+      return opt_in && std::strcmp(opt_in, "1") == 0;
+    }();
+    return enabled;
+  }
+  static bool ordinary_deeper_image_disk_enabled() {
+    static const bool enabled = [] {
+      const char* opt_in = std::getenv("DSGB10_ORDINARY_IMAGE_DEEPER_DISK");
+      return opt_in && std::strcmp(opt_in, "1") == 0;
+    }();
+    return enabled;
+  }
+  bool image_cache_enabled(const Request& rq) const {
+    return ordinary_image_cache_enabled() && !rq.spans.empty() &&
+           (rq.h.flags & image_prefix::kFlagCache) && rq.h.base_session_id == 0 &&
+           rq.img.capacity() <= image_prefix::kMaxRowBytes / sizeof(uint16_t);
+  }
+  bool durable_request(const Request& rq) const {
+    return durable_.enabled() && image_cache_enabled(rq) && (rq.h.flags & image_prefix::kFlagDurable);
+  }
+  void publish_image() {
+    for (auto& [id, x] : sess_) {
+      if (!x.durable_prompt) continue;
+      const int n = std::exchange(x.durable_prompt, 0);
+      const auto info = m_.state_info(x.h);
+      const int last_image = x.image_spans.back().start + x.image_spans.back().rows;
+      int best = -1;
+      // Prefer a window slightly inside the submitted prompt, before its mutable
+      // answer framing. Prefer covering every screenshot; then consider older ones.
+      std::tuple<bool, bool, int> best_key{};
+      for (const int snap : info.snaps) {
+        const int q = snap & ~1;
+        if (q < 128 || snap > n || (x.slot < 0 && q > info.saved) ||
+            q < static_cast<int>(x.image_spans.front().start + x.image_spans.front().rows)) continue;
+        bool split = false;
+        for (const auto& img : x.image_spans)
+          if (img.start < static_cast<unsigned>(snap) && img.start + img.rows > static_cast<unsigned>(q)) split = true;
+        if (split) continue;
+        auto key = std::make_tuple(q >= last_image, q <= n - kReplay, q);
+        if (key > best_key) best = snap, best_key = key;
+      }
+      if (best < 0) continue;
+      const int q = best & ~1;
+      Cmd c{};
+      c.op = kCmdState;
+      c.slot = x.slot;
+      c.ops[c.n_ops++] = {kStMarkOrdinaryDurable, x.h, 0, 0};
+      if (info.saved < q) c.ops[c.n_ops++] = {kStSave, x.h, info.saved, q};
+      issue(c);
+      const bool enc = std::find(x.enc_snaps.begin(), x.enc_snaps.end(), best) != x.enc_snaps.end();
+      durable_.save(m_, ring_, x.h, rng_(), x.hist, x.image_spans, x.image_rows,
+                    best, enc, static_cast<uint64_t>(unix_now()), o_.durable_image_bytes);
+      return;
+    }
+  }
   // Least recently used sessions out until the store fits the budget: spilled to the disk tier (one live
   // in a slot saved first, and the slot let go), or freed without one. Sessions in flight stay.
   void evict(uint64_t keep) {
@@ -949,10 +1055,11 @@ class Server {
 
   // The restart point for continuing session s (its state live or stored) after a common prefix of p,
   // for a prompt of n positions.
-  Plan choose(const Session& s, bool live, int p, int n) const {
+  Plan choose(const Session& s, bool live, int p, int n, bool after_save = false) const {
     Plan best;
     const model::Model::StateInfo info = m_.state_info(s.h);
-    p = live ? p : std::min(p, info.saved);  // a stored session's compressed caches go as far as its pages
+    // A stored session's compressed caches go only as far as its saved pages.
+    if (!live && !after_save) p = std::min(p, info.saved);
     const int lvl = reuse_exact();
     if (lvl >= 2) p = std::min(p, s.pf);  // WARM: never from positions the decode step computed
     auto consider = [&](int q, int how, int snap) {
@@ -1551,38 +1658,88 @@ class Server {
     // state goes to the store, and the fork goes on from it in place. A base in flight keeps its slot; its
     // state goes to the store, and the fork starts from there in a slot of its own.
     const int need = need_clamped(f.rq);
+    const bool image_request = !resume && !f.rq.spans.empty();
+    int p = 0;
     int s = S ? S->slot : -1;
-    if (s >= 0 && !fits(s, need)) persist_slot(s, true), s = -1;  // a small slot: the session moves to a big one
-    if (!S && src && src->slot >= 0) {
-      if (!flying_.count(src_id) && fits(src->slot, need)) s = src->slot;
-      else persist_slot(src->slot, false);
+    Plan pl;
+    Session disk_source;
+    if (image_request && image_cache_enabled(f.rq)) {
+      // Preview each candidate without allocating state or disturbing the slots.
+      // An off-slot live source can save its state, but the store can run out of
+      // room. Materialize only the winner, then check what actually survived.
+      auto select = [&](bool allow_save) {
+        const double now = now_s();
+        bool save_best = false;
+        std::tuple<int, int, uint64_t, uint64_t> best_key{};
+        src = nullptr;
+        p = 0, s = -1, pl = Plan{};
+        for (auto& [id, candidate] : sess_) {
+          if (candidate.image_spans.empty() || flying_.count(id) || f.rq.conn->dead ||
+              candidate.image_owner.lock() != f.rq.conn ||
+              image_prefix::expired(now, candidate.image_used)) continue;
+          const int common_tokens = std::min(lcp(candidate.hist, prompt), n - 1);
+          const int same = (int)image_prefix::common(common_tokens, fe::kImageDim, candidate.image_spans,
+                                                    candidate.image_rows, f.rq.spans, f.rq.img);
+          if (same == 0) continue;
+          const bool live = candidate.slot >= 0 && !keep.count(id) && fits(candidate.slot, need);
+          Plan restart = choose(candidate, live, same, n);
+          bool save = false;
+          if (allow_save && !live && candidate.slot >= 0) {
+            const Plan saved = choose(candidate, false, same, n, true);
+            if (saved.q > restart.q) restart = saved, save = true;
+          }
+          if (restart.q == 0) continue;
+          // A live restart avoids loading compressed pages. At equal stored
+          // positions, prefer one that needs no new save before it can load.
+          const int cost = live ? 0 : save ? 2 : 1;
+          const auto key = std::make_tuple(restart.q, -cost, candidate.used, UINT64_MAX - id);
+          if (key <= best_key) continue;
+          best_key = key;
+          src = &candidate, src_id = id, p = same, s = live ? candidate.slot : -1, pl = restart;
+          save_best = save;
+        }
+        return save_best;
+      };
+      if (select(true)) {
+        persist_slot(src->slot, false);
+        forget_evicted();
+        select(false);
+      }
+      // Prefer RAM when the disk checkpoint would only skip a short suffix.
+      constexpr int kMinDiskTokenGain = 8192;
+      if ((!pl.q || ordinary_deeper_image_disk_enabled()) && durable_request(f.rq)) {
+        const size_t min_pos = pl.q ? size_t(pl.q) + kMinDiskTokenGain : 0;
+        const auto hit = durable_.load(m_, ring_, next_h_, prompt, f.rq.spans, f.rq.img,
+                                       static_cast<uint64_t>(unix_now()), o_.ced, min_pos);
+        if (hit) {
+          disk_source.h = hit->h;
+          if (hit->encoder_only) disk_source.enc_snaps.push_back(hit->snap);
+          src = &disk_source;
+          src_id = 0;
+          s = -1;
+          p = hit->pos;
+          pl = Plan{hit->pos, kSnap, hit->snap};
+        }
+      }
+    } else if (!image_request) {
+      // The session's own slot, or its base's when the base is idle and fits.
+      // A base in flight keeps its slot and saves its state for the fork.
+      if (s >= 0 && !fits(s, need)) persist_slot(s, true), s = -1;
+      if (!S && src && src->slot >= 0) {
+        if (!flying_.count(src_id) && fits(src->slot, need)) s = src->slot;
+        else persist_slot(src->slot, false);
+      }
     }
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
-    int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
-    // Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span (start/rows/hash)
-    if (src && (!src->img_spans.empty() || !f.rq.spans.empty())) {
-      const size_t ncmp = std::max(src->img_spans.size(), f.rq.spans.size());
-      for (size_t k = 0; k < ncmp; ++k) {
-        const bool ha = k < src->img_spans.size(), hb = k < f.rq.spans.size();
-        if (ha && hb && src->img_spans[k].start == f.rq.spans[k].start &&
-            src->img_spans[k].rows == f.rq.spans[k].rows && src->img_spans[k].hash == f.rq.spans[k].hash)
-          continue;
-        int cut = p;
-        if (ha) cut = std::min(cut, (int)src->img_spans[k].start);
-        if (hb) cut = std::min(cut, (int)f.rq.spans[k].start);
-        p = std::max(0, cut);
-        break;
-      }
-      for (const fe::ImageSpan& sp : f.rq.spans)
-        if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
-    }
-    const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
+    if (src) p = std::min(lcp(src->hist, prompt), n - 1);
+    if (!image_request && src) pl = choose(*src, src_live, p, n);
     const int q = pl.q;
     const int lvl = reuse_exact();
     const int src_pf = src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
     bool all_pf = true;                    // every row of this run went through the prefill path
+    if (image_request && q > 0) src->image_used = now_s();
     NVTX_RANGE("req %llu new %d ctx %d %s", (unsigned long long)h.req_id, n - q, n, kHow[pl.how]);
     if (!resume) {
       f.q = q, f.pl = pl;
@@ -1640,7 +1797,8 @@ class Server {
     S->used = ++clock_;
     S->t_used = unix_now();
     S->hist.assign(prompt.begin(), prompt.begin() + q);
-    S->img_spans = f.rq.spans;
+    S->image_spans = f.rq.spans;
+    S->image = !f.rq.spans.empty();
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
@@ -1707,7 +1865,7 @@ class Server {
       bool need_imgs = false;
       for (const fe::ImageSpan& sp : f.rq.spans)
         if ((int)(sp.start + sp.rows) > q) { need_imgs = true; break; }
-      if (need_imgs) images(f.rq);
+      if (need_imgs) images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     bool clear_imgs = false;
@@ -1818,22 +1976,28 @@ class Server {
     return true;
   }
 
-  // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow.
-  void images(const Request& rq) {
+  // PR #9's suffix-only image transfer. The first unreused span can straddle q.
+  void images(const Request& rq, int q) {
+    size_t skipped_rows = 0;
+    const size_t first = image_prefix::suffix(rq.spans, q, skipped_rows);
+    if (first == rq.spans.size()) return;
     const double t0 = now_s();
     Cmd c{};
     c.op = kCmdImages;
-    c.n = (int)rq.spans.size();
+    c.n = (int)(rq.spans.size() - first);
     issue(c);
-    std::vector<int32_t> lh(2 * rq.spans.size());
-    for (size_t i = 0; i < rq.spans.size(); ++i)
-      lh[i] = (int32_t)rq.spans[i].start, lh[rq.spans.size() + i] = (int32_t)(rq.spans[i].start + rq.spans[i].rows);
-    bcast_payload(ring_, lh.data(), lh.size() * 4, 0);
-    std::vector<uint16_t> rows(rq.img);
-    bcast_payload(ring_, rows.data(), rows.size() * 2, 0);
+    std::vector<int32_t> lh(2 * c.n);
+    for (int i = 0; i < c.n; ++i) {
+      const auto& span = rq.spans[first + i];
+      lh[i] = (int32_t)span.start;
+      lh[c.n + i] = (int32_t)(span.start + span.rows);
+    }
+    std::vector<uint16_t> rows(rq.img.begin() + skipped_rows * fe::kImageDim, rq.img.end());
+    bcast_payload(ring_, lh.data(), lh.size() * sizeof(int32_t), 0);
+    bcast_payload(ring_, rows.data(), rows.size() * sizeof(uint16_t), 0);
     m_.set_images(c.n, lh.data(), lh.data() + c.n, rows.data());
-    std::printf("serve: req %llu images: %d spans, %zu rows, sent to every rank in %.1f ms\n",
-                (unsigned long long)rq.h.req_id, c.n, rows.size() / fe::kImageDim, 1e3 * (now_s() - t0));
+    std::printf("serve: req %llu images: %d of %zu spans, %zu rows, sent to every rank in %.1f ms\n",
+                (unsigned long long)rq.h.req_id, c.n, rq.spans.size(), rows.size() / fe::kImageDim, 1e3 * (now_s() - t0));
   }
 
   bool ended(Flight& f, uint32_t why) {
@@ -2183,12 +2347,24 @@ class Server {
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
     if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
+    const bool cancelled = !f.rq.spans.empty() && Io::cancelled(f.rq);
     Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
     flying_.erase(h.session_id);
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
     Session* S = (h.flags & fe::kFlagKeep) && !released ? find(h.session_id) : nullptr;
+    if (S && S->image) {
+      if (!cancelled && (why == fe::kStop || why == fe::kLength || why == fe::kContext) && image_cache_enabled(f.rq)) {
+        if (durable_request(f.rq)) S->durable_prompt = static_cast<int>(f.rq.prompt.size());
+        S->image_spans = std::move(f.rq.spans);
+        S->image_rows = std::move(f.rq.img);
+        S->image_owner = f.rq.conn;
+        S->image_used = t_end;
+      } else {
+        S = nullptr;
+      }
+    }
     if (S) thin(*S);
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
     const DecodeEnd* de = &f.de;
@@ -2258,6 +2434,8 @@ class Server {
   int next_h_ = 1;
   uint64_t clock_ = 0;
   std::mt19937_64 rng_{std::random_device{}()};
+  double next_image_prune_ = 0;
+  DurableImages durable_;
 };
 
 }  // namespace
