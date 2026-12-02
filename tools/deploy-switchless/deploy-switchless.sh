@@ -1299,6 +1299,22 @@ phase_serve() {
   load_fleet
   ensure_ring_dirs
   need_bins "$SRC/engine/build/server/dsgb10_rank" "$SRC/frontend/target/release/dsfront"
+  # The model's files, which `start` does not make: without them the engine dies at once with
+  # "open .../rank0.dsw: No such file or directory" and service.sh restarts it until it gives up.
+  local r missing=()
+  for r in 0 1 2 3; do
+    local w h e
+    w=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_WEIGHTS")" "$r")")
+    h=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_HASHMAP")" "$r")")
+    e=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_ENGRAM")" "$r")")
+    [ -f "$w" ] || missing+=("rank $r weights ($w)")
+    [ -f "$h" ] || missing+=("rank $r Engram hash map ($h)")
+    [ -f "$e/engram-l1-r${r}of4.bin" ] || missing+=("rank $r Engram shard ($e)")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    for r in "${missing[@]}"; do warn "missing: $r"; done
+    die "the model's files are not there: run ./deploy-switchless.sh --phase weights --phase engram --phase gate (or 'deploy' for every phase)"
+  fi
   [ -f "$TOKENIZER" ] || keep_tokenizer
   local key=$WORK/api-key
   if [ ! -s "$key" ]; then
