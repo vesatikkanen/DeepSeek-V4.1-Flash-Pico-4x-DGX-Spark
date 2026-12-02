@@ -10,6 +10,10 @@ target_link_libraries(coll_tests dsmodel)
 add_executable(spec_batch_test tests/spec_batch_test.cu)
 target_include_directories(spec_batch_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# Host-only exhaustive open-interval and Gumbel endpoint regression.
+add_executable(sample_rng_test tests/sample_rng_test.cpp)
+target_include_directories(sample_rng_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 # Profiling builds (-DDSGB10_NVTX=ON): NVTX ranges per turn, chunk, layer and part for nsys (model/nvtx.h),
 # and DSGB10_ROUTE_DUMP (model/prefill.cu). The ranges cost nothing without a profiler attached.
 option(DSGB10_NVTX "NVTX ranges in the model and the server, for nsys" OFF)
