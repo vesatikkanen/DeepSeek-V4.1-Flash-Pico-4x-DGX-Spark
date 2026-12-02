@@ -1295,15 +1295,13 @@ vision_stop() {
   step "stopped the image encoder ($VISION_NAME)"
 }
 
-phase_serve() {
+# The model's files, which neither `start` nor `redeploy` makes: without them the engine dies at once
+# with "open .../rank0.dsw: No such file or directory", and service.sh restarts it until it gives up.
+# Every path that starts the service calls this first.
+need_model_files() {
   load_fleet
-  ensure_ring_dirs
-  need_bins "$SRC/engine/build/server/dsgb10_rank" "$SRC/frontend/target/release/dsfront"
-  # The model's files, which `start` does not make: without them the engine dies at once with
-  # "open .../rank0.dsw: No such file or directory" and service.sh restarts it until it gives up.
-  local r missing=()
+  local r w h e missing=()
   for r in 0 1 2 3; do
-    local w h e
     w=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_WEIGHTS")" "$r")")
     h=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_HASHMAP")" "$r")")
     e=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_ENGRAM")" "$r")")
@@ -1315,6 +1313,13 @@ phase_serve() {
     for r in "${missing[@]}"; do warn "missing: $r"; done
     die "the model's files are not there: run ./deploy-switchless.sh --phase weights --phase engram --phase gate (or 'deploy' for every phase)"
   fi
+}
+
+phase_serve() {
+  load_fleet
+  ensure_ring_dirs
+  need_bins "$SRC/engine/build/server/dsgb10_rank" "$SRC/frontend/target/release/dsfront"
+  need_model_files
   [ -f "$TOKENIZER" ] || keep_tokenizer
   local key=$WORK/api-key
   if [ ! -s "$key" ]; then
@@ -1493,6 +1498,7 @@ redeploy() {
   fi
   log "restarting the service"
   # Checked before the stop: a failure here must not leave the service down.
+  need_model_files
   vision_preflight || exit 1
   service_stop
   service_start || die "the restart failed: ./deploy-switchless.sh logs"
