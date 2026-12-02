@@ -1251,6 +1251,8 @@ enum Phase {
     AfterCalls,
     /// Malformed tool calls: everything else is plain content.
     Raw,
+    /// Malformed protocol, quarantined: nothing more is emitted, so no protocol text can leak.
+    Failed,
     Done,
 }
 
@@ -1281,6 +1283,8 @@ pub struct StreamParser {
     args: Vec<(String, String, String)>,
     tools: bool,
     pub saw_eos: bool,
+    /// Malformed protocol, quarantined: the reply is a model-output error, never assistant text.
+    error: Option<&'static str>,
 }
 
 impl StreamParser {
@@ -1306,6 +1310,7 @@ impl StreamParser {
                 name: String::new(),
                 args: Vec::new(),
                 saw_eos: false,
+                error: None,
             },
             ToolPrefill::Invoke(name) if mode == ThinkingMode::Chat && tools => StreamParser {
                 tools,
@@ -1317,6 +1322,7 @@ impl StreamParser {
                 name,
                 args: Vec::new(),
                 saw_eos: false,
+                error: None,
             },
             _ => StreamParser {
                 tools,
@@ -1334,6 +1340,7 @@ impl StreamParser {
                 name: String::new(),
                 args: Vec::new(),
                 saw_eos: false,
+                error: None,
             },
         }
     }
@@ -1343,7 +1350,7 @@ impl StreamParser {
     }
 
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
-        if self.phase == Phase::Done {
+        if matches!(self.phase, Phase::Done | Phase::Failed) {
             return;
         }
         self.buf.push_str(text);
@@ -1352,21 +1359,29 @@ impl StreamParser {
 
     /// End of generation: flush everything that is left.
     pub fn finish(&mut self, out: &mut Vec<Delta>) {
+        if matches!(self.phase, Phase::Done | Phase::Failed) {
+            self.buf.clear();
+            return;
+        }
         self.advance(out, true);
+        // A block cut off inside a call (max_tokens, a stop) is malformed protocol, not prose: showing
+        // it as text is what leaked DSML to the client. Quarantine it, as the other malformed cases are.
+        if matches!(self.phase, Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam) {
+            let rest = std::mem::take(&mut self.buf);
+            let raw = self.unparsed(&rest);
+            let trimmed = raw.trim_start_matches(['>', '\n']);
+            // Cut off right after a complete call (or the block marker): parse_tool_calls accepts that.
+            let complete = self.phase == Phase::ExpectCall
+                && self.pos >= rest.len()
+                && (raw.trim().is_empty() || CALLS_END.starts_with(trimmed) || CALLS_END_ALT.starts_with(trimmed));
+            if !complete {
+                self.fail("incomplete tool invocation");
+            }
+        }
         let rest = std::mem::take(&mut self.buf);
         match self.phase {
             Phase::Reasoning if !rest.is_empty() => out.push(Delta::Reasoning(rest)),
             Phase::Content | Phase::Raw if !rest.is_empty() => out.push(Delta::Content(rest)),
-            // Cut off right after a complete call (or the block marker): parse_tool_calls accepts that.
-            Phase::ExpectCall if self.pos >= rest.len() => {}
-            Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam => {
-                // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
-                let raw = self.unparsed(&rest);
-                let trimmed = raw.trim_start_matches(['>', '\n']);
-                if !raw.trim().is_empty() && !CALLS_END.starts_with(trimmed) && !CALLS_END_ALT.starts_with(trimmed) {
-                    out.push(Delta::Content(raw));
-                }
-            }
             _ => {}
         }
         self.phase = Phase::Done;
@@ -1438,13 +1453,21 @@ impl StreamParser {
         self.scan = 0;
     }
 
-    fn fail(&mut self, out: &mut Vec<Delta>) {
-        let raw = self.unparsed(&self.buf);
+    /// Malformed protocol is quarantined, never downgraded to assistant text: pushing the raw block
+    /// out as content is what leaked DSML to the client. The reply becomes a model-output error, and
+    /// the calls already emitted stay emitted.
+    fn fail(&mut self, message: &'static str) {
+        self.error = Some(message);
         self.buf.clear();
         self.pos = 0;
         self.scan = 0;
-        self.phase = Phase::Raw;
-        out.push(Delta::Content(raw));
+        self.phase = Phase::Failed;
+    }
+
+    /// The malformed-protocol error, if the reply had one. The server turns it into a model-output
+    /// error rather than answering with the protocol text as prose.
+    pub fn protocol_error(&self) -> Option<&'static str> {
+        self.error
     }
 
     fn emit_call(&mut self, out: &mut Vec<Delta>) {
@@ -1544,7 +1567,7 @@ impl StreamParser {
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
                             if !gap_is_gt_ws(&self.buf[self.pos..p]) {
-                                self.fail(out);
+                                self.fail("malformed tool-call protocol");
                                 continue;
                             }
                             if s == CALLS_END || s == CALLS_END_ALT {
@@ -1559,7 +1582,7 @@ impl StreamParser {
                         }
                         None => {
                             if !gap_can_be_gt_ws(&self.buf[self.pos..], &stops) {
-                                self.fail(out);
+                                self.fail("malformed tool-call protocol");
                                 continue;
                             }
                             return;
@@ -1569,7 +1592,7 @@ impl StreamParser {
                 Phase::Name => match self.find_stop(&[PARAM_START, CALL_END]) {
                     Some((p, s)) => {
                         let Some(name) = match_tool_name_lenient(&self.buf[self.pos..p]) else {
-                            self.fail(out);
+                            self.fail("malformed tool-call protocol");
                             continue;
                         };
                         self.name = name;
@@ -1588,11 +1611,11 @@ impl StreamParser {
                 Phase::Param => match self.find_stop(&[PARAM_END]) {
                     Some((p, s)) => {
                         let Some((pname, flag, value)) = match_param_lenient(&self.buf[self.pos..p]) else {
-                            self.fail(out);
+                            self.fail("malformed tool-call protocol");
                             continue;
                         };
                         if self.args.iter().any(|(k, _, _)| *k == pname) {
-                            self.fail(out);
+                            self.fail("malformed tool-call protocol");
                             continue;
                         }
                         self.args.push((pname, value, flag));
@@ -1607,7 +1630,7 @@ impl StreamParser {
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
                             if !gap_is_gt_ws(&self.buf[self.pos..p]) {
-                                self.fail(out);
+                                self.fail("malformed tool-call protocol");
                                 continue;
                             }
                             if s == PARAM_START {
@@ -1622,7 +1645,7 @@ impl StreamParser {
                         }
                         None => {
                             if !gap_can_be_gt_ws(&self.buf[self.pos..], &stops) {
-                                self.fail(out);
+                                self.fail("malformed tool-call protocol");
                                 continue;
                             }
                             return;
@@ -1633,7 +1656,10 @@ impl StreamParser {
                     if let Some(e) = self.buf.find(EOS) {
                         let before = self.buf[..e].to_string();
                         if !before.trim().is_empty() {
-                            out.push(Delta::Content(before));
+                            // Only EOS may follow the block. Anything else is malformed protocol, and
+                            // passing it on as content is what leaked DSML to the client.
+                            self.fail("text after the tool-call block");
+                            return;
                         }
                         self.buf.clear();
                         self.saw_eos = true;
@@ -1643,15 +1669,15 @@ impl StreamParser {
                     let keep = if at_end { 0 } else { Self::holdback(&self.buf, &[EOS]) };
                     let n = self.buf.len() - keep;
                     if n > 0 && !self.buf[..n].trim().is_empty() {
-                        // text after the block, which the reference rejects: pass it on
-                        out.push(Delta::Content(self.buf[..n].to_string()));
+                        self.fail("text after the tool-call block");
+                        return;
                     }
                     if n > 0 {
                         self.consume(n);
                     }
                     return;
                 }
-                Phase::Done => {
+                Phase::Failed | Phase::Done => {
                     self.buf.clear();
                     return;
                 }
@@ -1768,7 +1794,6 @@ mod tests {
 
     #[test]
     fn stream_parser_resilient_dsml_and_prefill() {
-        // 0-newline after </think>, extra blank lines, 0-arg without newline, Python True, nested DSML repair
         let text = "Think.</think><｜DSML｜ calls>\n\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"flag\" string=\"false\">True</｜DSML｜ parameter>\n\n<｜DSML｜ parameter name=\"budget\" string=\"false\">{\"min\" string=\"false\">10, \"max\" string=\"false\">20}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
         let mut p = StreamParser::new(ThinkingMode::Thinking);
         let mut out = Vec::new();

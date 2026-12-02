@@ -1321,6 +1321,13 @@ impl Gen {
                         self.flush(out);
                     }
                     self.parser.finish(out);
+                    // Malformed protocol is a model-output error, never assistant text: answering
+                    // with the raw DSML as prose is what leaked it to the client.
+                    if let Some(e) = self.parser.protocol_error() {
+                        self.app.sessions.lock().unwrap().abandon(self.session_id);
+                        self.app.engine.release(self.session_id);
+                        return Some(Err(format!("malformed model output protocol: {e}")));
+                    }
                     let finish = if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
                     } else if let Some(f) = self.stopped {
