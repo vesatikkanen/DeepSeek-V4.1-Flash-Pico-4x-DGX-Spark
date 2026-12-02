@@ -181,6 +181,12 @@ impl Gate {
         self.st.lock().unwrap().held.is_some()
     }
 
+    /// (in flight, waiting at the gate): the two gauges `/metrics` exports.
+    pub fn load(&self) -> (u32, u32) {
+        let s = self.st.lock().unwrap();
+        (s.in_flight, s.waiting)
+    }
+
     /// One admin command: `status`, `hold IDLE_S` or `release`; its one-line answer.
     pub fn command(&self, line: &str, connected: bool) -> String {
         let w: Vec<&str> = line.split_whitespace().collect();

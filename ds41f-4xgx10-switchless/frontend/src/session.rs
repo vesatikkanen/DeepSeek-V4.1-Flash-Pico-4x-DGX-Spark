@@ -33,6 +33,10 @@ struct Session {
     /// Collision-free image spans `(start, rows, hash)` in `ids`; empty for text-only sessions.
     img_sigs: Vec<(usize, u32, u64)>,
     busy: bool,
+    /// A cancelled response may record its transcript before the engine stops using the state.
+    pending: bool,
+    dependents: usize,
+    retired: bool,
     last_used: u64,
     /// Unix time of its last request: a saved table leaves out what is older than its limit.
     t_used: u64,
@@ -150,7 +154,7 @@ impl SessionTable {
         let now = unix_now();
         let (mut body, mut n) = (Vec::new(), 0u64);
         for (&id, s) in &self.sessions {
-            if s.busy || !s.img_sigs.is_empty() || now.saturating_sub(s.t_used) > max_age_s {
+            if s.busy || s.pending || s.retired || !s.img_sigs.is_empty() || now.saturating_sub(s.t_used) > max_age_s {
                 continue;
             }
             n += 1;
@@ -248,7 +252,7 @@ impl SessionTable {
                 continue; // another tokenizer's ids
             }
             let prompt_ids_len = ids.len();
-            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, prompt_ids_len, img_sigs: Vec::new(), busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, prompt_ids_len, img_sigs: Vec::new(), busy: false, pending: false, dependents: 0, retired: false, last_used, t_used });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -267,13 +271,13 @@ impl SessionTable {
         id
     }
 
-    /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
+    /// Reserve a destination and pin its fork base until the engine reaches a terminal event
+    /// (or submission fails). Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
-            if !s.img_sigs.is_empty() {
+            if s.retired || !s.img_sigs.is_empty() {
                 continue;
             }
             let n = common_prefix(text.as_bytes(), s.text.as_bytes());
@@ -305,7 +309,7 @@ impl SessionTable {
                     }
                 }
                 let ids = s.ids[..cut.1].to_vec();
-                let in_place = !s.busy && shared + PROMPT_SLACK >= s.prompt_len;
+                let in_place = !s.busy && !s.pending && s.dependents == 0 && shared + PROMPT_SLACK >= s.prompt_len;
                 let plan = if in_place {
                     Plan { session_id: sid, base_session_id: 0, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
                 } else {
@@ -321,6 +325,9 @@ impl SessionTable {
             let s = &self.sessions[&sid].ids;
             plan.common = s.iter().zip(&plan.ids).take_while(|(a, b)| a == b).count();
         }
+        if let Some(base) = self.sessions.get_mut(&plan.base_session_id) {
+            base.dependents += 1;
+        }
         let clock = self.clock;
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
             text: String::new(),
@@ -330,10 +337,14 @@ impl SessionTable {
             prompt_ids_len: 0,
             img_sigs: Vec::new(),
             busy: false,
+            pending: false,
+            dependents: 0,
+            retired: false,
             last_used: clock,
             t_used: 0,
         });
         s.busy = true;
+        s.pending = true;
         s.last_used = clock;
         s.t_used = unix_now();
         let released = self.evict(plan.session_id);
@@ -362,6 +373,9 @@ impl SessionTable {
         self.clock += 1;
         let mut best: Option<(u64, usize, bool, u64)> = None; // (sid, common, idle, last_used)
         for (&id, s) in &self.sessions {
+            if s.retired {
+                continue;
+            }
             let mut m = expanded_ids.iter().zip(&s.ids).take_while(|(a, b)| a == b).count();
             if !expanded_ids.is_empty() && m >= expanded_ids.len() {
                 m = expanded_ids.len() - 1;
@@ -408,7 +422,7 @@ impl SessionTable {
             },
             Some((sid, m, _, _)) => {
                 let s = &self.sessions[&sid];
-                let in_place = !s.busy && !s.img_sigs.is_empty() && m + 4 >= s.prompt_ids_len;
+                let in_place = !s.busy && !s.pending && s.dependents == 0 && !s.img_sigs.is_empty() && m + 4 >= s.prompt_ids_len;
                 if in_place {
                     Plan {
                         session_id: sid,
@@ -432,6 +446,9 @@ impl SessionTable {
                 }
             }
         };
+        if let Some(base) = self.sessions.get_mut(&plan.base_session_id) {
+            base.dependents += 1;
+        }
         let clock = self.clock;
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
             text: String::new(),
@@ -441,10 +458,14 @@ impl SessionTable {
             prompt_ids_len: 0,
             img_sigs: Vec::new(),
             busy: false,
+            pending: false,
+            dependents: 0,
+            retired: false,
             last_used: clock,
             t_used: 0,
         });
         s.busy = true;
+        s.pending = true;
         s.last_used = clock;
         s.t_used = unix_now();
         let released = self.evict(plan.session_id);
@@ -452,8 +473,8 @@ impl SessionTable {
     }
 
     /// Record what the session holds after a request: the prompt and the generated ids.
-    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
-        let Some(s) = self.sessions.get_mut(&session_id) else { return };
+    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) -> Vec<u64> {
+        let Some(s) = self.sessions.get_mut(&session_id).filter(|s| !s.retired) else { return Vec::new() };
         let gen_bytes = tok.decode_bytes(generated);
         let mut text = prompt_text.to_string();
         let mut ids = prompt_ids.to_vec();
@@ -476,12 +497,13 @@ impl SessionTable {
         s.prompt_ids_len = prompt_ids.len();
         s.img_sigs.clear();
         s.busy = false;
+        self.evict(0)
     }
 
     /// Record an image session's expanded prompt ids, image span signatures, and generated ids.
     /// Text is cleared so text-only `plan()` never collides with expanded image spans.
-    pub fn finish_images(&mut self, session_id: u64, prompt_ids: &[u32], img_sigs: &[(usize, u32, u64)], generated: &[u32]) {
-        let Some(s) = self.sessions.get_mut(&session_id) else { return };
+    pub fn finish_images(&mut self, session_id: u64, prompt_ids: &[u32], img_sigs: &[(usize, u32, u64)], generated: &[u32]) -> Vec<u64> {
+        let Some(s) = self.sessions.get_mut(&session_id).filter(|s| !s.retired) else { return Vec::new() };
         let mut ids = Vec::with_capacity(prompt_ids.len() + generated.len());
         ids.extend_from_slice(prompt_ids);
         ids.extend_from_slice(generated);
@@ -492,12 +514,51 @@ impl SessionTable {
         s.prompt_ids_len = prompt_ids.len();
         s.img_sigs = img_sigs.to_vec();
         s.busy = false;
+        self.evict(0)
     }
 
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {
         self.sessions.remove(&session_id);
+    }
+
+    /// Stop matching a failed response without releasing state still owned by the engine.
+    pub fn retire(&mut self, session_id: u64) -> Vec<u64> {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.retired = true;
+            if !s.pending && s.dependents == 0 {
+                self.sessions.remove(&session_id);
+                return vec![session_id];
+            }
+        }
+        Vec::new()
+    }
+
+    /// Complete engine ownership independently of the client reading its output. A failed
+    /// destination stops matching immediately, but its engine state can still serve older
+    /// fork requests that already selected it.
+    pub fn terminal(&mut self, session_id: u64, base_session_id: u64, failed: bool) -> Vec<u64> {
+        let mut released = Vec::new();
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.pending = false;
+            if failed || s.retired {
+                s.retired = true;
+                if s.dependents == 0 {
+                    self.sessions.remove(&session_id);
+                    released.push(session_id);
+                }
+            }
+        }
+        if let Some(base) = self.sessions.get_mut(&base_session_id) {
+            base.dependents -= 1;
+            if base.retired && !base.pending && base.dependents == 0 {
+                self.sessions.remove(&base_session_id);
+                released.push(base_session_id);
+            }
+        }
+        released.extend(self.evict(0));
+        released
     }
 
     /// Drop least recently used idle sessions over the limits; returns their ids.
@@ -508,7 +569,12 @@ impl SessionTable {
             if self.sessions.len() <= self.max_sessions && total <= self.max_tokens {
                 return out;
             }
-            let victim = self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id);
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(&id, s)| id != keep && !s.busy && !s.pending && s.dependents == 0)
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(&id, _)| id);
             match victim {
                 Some(id) => {
                     self.sessions.remove(&id);
@@ -527,7 +593,12 @@ impl SessionTable {
     pub fn trim_to(&mut self, max: usize, keep: u64) -> Vec<u64> {
         let mut out = Vec::new();
         while self.sessions.len() > max {
-            let victim = self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id);
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(&id, s)| id != keep && !s.busy && !s.pending && s.dependents == 0)
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(&id, _)| id);
             match victim {
                 Some(id) => {
                     self.sessions.remove(&id);
@@ -689,6 +760,7 @@ mod tests {
         assert_eq!(pl1.base_session_id, 0);
         let gen1 = vec![20u32, 21, 22, 1];
         t.finish_images(pl1.session_id, &p1, &sig_a, &gen1);
+        t.terminal(pl1.session_id, pl1.base_session_id, false);
 
         // Turn 2 follow-up on same image A: in-place reuse of full Turn 1 prompt + reply
         let mut p2 = p1.clone();
@@ -699,6 +771,7 @@ mod tests {
         assert_eq!(pl2.base_session_id, 0);
         assert_eq!(pl2.reused, p1.len() + gen1.len());
         t.finish_images(pl2.session_id, &p2, &sig_a, &[40, 1]);
+        t.terminal(pl2.session_id, pl2.base_session_id, false);
 
         // Different question on same image A: forks (reuses image span) without overwriting session
         let mut p_fork = vec![0u32, 1];
@@ -709,6 +782,7 @@ mod tests {
         assert_eq!(pl_fork.base_session_id, pl1.session_id);
         assert_eq!(pl_fork.reused, 42);
         t.finish_images(pl_fork.session_id, &p_fork, &sig_a, &[99, 1]);
+        t.terminal(pl_fork.session_id, pl_fork.base_session_id, false);
 
         // Image B: IDENTICAL token IDs & dimensions (rows=40 at start=2), DIFFERENT hash 0xBBBB -> ZERO reuse!
         let sig_b = vec![(2usize, 40u32, 0xBBBBu64)];
@@ -717,6 +791,7 @@ mod tests {
         assert_eq!(pl_b.base_session_id, 0);
         assert_ne!(pl_b.session_id, pl1.session_id);
         t.finish_images(pl_b.session_id, &p1, &sig_b, &[50, 1]);
+        t.terminal(pl_b.session_id, pl_b.base_session_id, false);
 
         // Long shared system prompt (24 tokens) BEFORE differing image hash -> reuses system prefix only, stops at start=24!
         let mut sys_a: Vec<u32> = (100..124).collect();
@@ -725,6 +800,7 @@ mod tests {
         let sig_sa = vec![(24usize, 40u32, 0x1111u64)];
         let (pl_sa, _) = t.plan_images(&sys_a, &sig_sa);
         t.finish_images(pl_sa.session_id, &sys_a, &sig_sa, &[70, 1]);
+        t.terminal(pl_sa.session_id, pl_sa.base_session_id, false);
 
         let sig_sb = vec![(24usize, 40u32, 0x2222u64)];
         let (pl_sb, _) = t.plan_images(&sys_a, &sig_sb);
