@@ -143,6 +143,7 @@ CKPT=${CKPT:-$WORK/DeepSeek-V4.1-Flash-1017}         # the checkpoint's director
 # redirects those 52 tensors to it; the view is a directory of symlinks to the official shards, so it
 # costs no disk. The two variants need different weight files, so switching re-cuts them.
 MODEL_VARIANT=${MODEL_VARIANT:-official}             # official | abliterated
+VARIANT_EXPLICIT=0                                   # 1 when --official/--abliterated/--variant was given
 ABLIT_REPO=${ABLIT_REPO:-drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated}
 ABLIT_FILE=${ABLIT_FILE:-wo_b_l10_35_1017.safetensors}
 ABLIT_LAYERS=${ABLIT_LAYERS:-10-35}                  # the layers the overlay replaces
@@ -905,23 +906,23 @@ ckpt_for_convert() {
 # never overwrites the other one's 72 GiB files. .../weights/rank<r>.dsw becomes
 # .../weights/rank<r>-abliterated.dsw. Any variant suffix already there is replaced, so this is
 # idempotent and switching back to official removes it.
-variant_path() {  # fleet-value
-  local p=$1
+variant_path() {  # fleet-value [variant]
+  local p=$1 v=${2:-$MODEL_VARIANT}
   # Drop a variant suffix this script added before, keeping the .dsw, so the function is idempotent.
   case $p in
     *-abliterated.dsw) p=${p%-abliterated.dsw}.dsw ;;
     *-official.dsw) p=${p%-official.dsw}.dsw ;;
   esac
-  if [ "$MODEL_VARIANT" = official ]; then printf '%s\n' "$p"; return 0; fi
+  if [ "$v" = official ]; then printf '%s\n' "$p"; return 0; fi
   case $p in
-    *.dsw) printf '%s\n' "${p%.dsw}-$MODEL_VARIANT.dsw" ;;
-    *) printf '%s\n' "$p.$MODEL_VARIANT" ;;
+    *.dsw) printf '%s\n' "${p%.dsw}-$v.dsw" ;;
+    *) printf '%s\n' "$p.$v" ;;
   esac
 }
 
 # The weights' path for a rank, as the engine will read it (the fleet file's value, {rank} substituted).
-variant_weights() {  # rank
-  variant_path "$(fleet_rank "$(fleet_get "RANK$1_WEIGHTS")" "$1")"
+variant_weights() {  # rank [variant]
+  variant_path "$(fleet_rank "$(fleet_get "RANK$1_WEIGHTS")" "$1")" "${2:-$MODEL_VARIANT}"
 }
 
 # The engine reads RANK<r>_WEIGHTS from the fleet file (main.cpp's path()), not from this script, so the
@@ -1038,22 +1039,28 @@ weights_variant() {
 # The last one is the only proof: the engine prints the file it opened as its first log line, so a
 # settings file or a marker cannot lie about it.
 cmd_variant() {
-  local was d log loaded running
+  local was d log loaded running want
   was=$(weights_variant)
-  printf 'this run:   %s\n' "$MODEL_VARIANT"
+  # A read-only command has to say what is on disk, not what the default would be: MODEL_VARIANT
+  # defaults to official, which is the wrong answer when the weights are the abliterated ones.
+  want=$MODEL_VARIANT
+  if [ "$VARIANT_EXPLICIT" = 0 ] && [ -n "$was" ]; then want=$was; fi
+  printf 'this run:   %s\n' "$want"
   printf 'on disk:    %s\n' "${was:-unknown (no weights cut by this script yet)}"
-  if [ "$MODEL_VARIANT" = abliterated ]; then
+  if [ "$want" = abliterated ]; then
     printf 'overlay:    %s/%s\n' "$ABLIT_DL" "$ABLIT_FILE"
     printf 'view:       %s\n' "$ABLIT_VIEW"
   fi
   if [ -r "$FLEET" ] && [ -r "$SRC/engine/server/fleet.sh" ]; then
     load_fleet
     printf 'fleet file: %s\n' "$(fleet_rank "$(fleet_get RANK0_WEIGHTS)" 0)"
-    printf 'weights:    %s\n' "$(variant_weights 0)"
+    printf 'weights:    %s\n' "$(variant_weights 0 "$want")"
     d=$(local_path "$FLEET_SERVICE_DIR")/logs
     log=$d/rank.0.log
     if [ -f "$log" ]; then
-      loaded=$(grep -o 'weights [^;]*' "$log" | tail -1 | sed 's/^weights //')
+      # The engine prints the file it opened on its first line, as "...; weights <path>; ...". Read
+      # that line only: later lines mention weights too ("gathered weights for 8192-row chunks").
+      loaded=$(head -1 "$log" | sed -n 's/.*; weights \([^;]*\).*/\1/p')
       if [ -n "$loaded" ]; then
         printf 'running:    %s\n' "$loaded"
         case $loaded in
@@ -1061,11 +1068,11 @@ cmd_variant() {
           *-official.dsw) running=official ;;
           *) running=official ;;
         esac
-        if [ "$running" = "$MODEL_VARIANT" ]; then
+        if [ "$running" = "$want" ]; then
           printf '            (the running engine has the %s weights)\n' "$running"
         else
           printf '            (the running engine has the %s weights: restart to apply %s)\n' \
-            "$running" "$MODEL_VARIANT"
+            "$running" "$want"
         fi
         # The engine's run id hashes this file's path, size and mtime, so these are what a switch
         # changes; a switch that did not re-cut would leave them alone.
@@ -1083,8 +1090,9 @@ cmd_variant() {
       printf 'running:    (no %s: the service has not started since this log was rotated)\n' "$log"
     fi
   fi
-  if [ -n "$was" ] && [ "$was" != "$MODEL_VARIANT" ]; then
-    printf '\nswitch: ./deploy-switchless.sh --%s --phase weights --phase serve\n' "$MODEL_VARIANT"
+  # The hint is how to make the disk match what this run would serve, so it names $want, not $was.
+  if [ -n "$was" ] && [ "$was" != "$want" ]; then
+    printf '\nswitch: ./deploy-switchless.sh --%s --phase weights --phase serve\n' "$want"
   fi
 }
 
@@ -1878,9 +1886,9 @@ main() {
       --no-vision) VISION=0; shift ;;
       --tuned) TUNED=1; shift ;;
       --no-tuned) TUNED=0; shift ;;
-      --official) MODEL_VARIANT=official; shift ;;
-      --abliterated) MODEL_VARIANT=abliterated; shift ;;
-      --variant) MODEL_VARIANT=$2; shift 2 ;;
+      --official) MODEL_VARIANT=official; VARIANT_EXPLICIT=1; shift ;;
+      --abliterated) MODEL_VARIANT=abliterated; VARIANT_EXPLICIT=1; shift ;;
+      --variant) MODEL_VARIANT=$2; VARIANT_EXPLICIT=1; shift 2 ;;
       --list) printf '%s\n' "${PHASES[@]}"; exit 0 ;;
       -h | --help) usage 0; exit 0 ;;
       deploy | all) CMD=deploy; shift ;;
