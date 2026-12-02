@@ -14,6 +14,9 @@
 #   ./deploy-switchless.sh start|stop|restart   # the service
 #   ./deploy-switchless.sh status|logs          # what it is doing, its last log lines
 #   ./deploy-switchless.sh key                  # the API key, as an Authorization header
+#   ./deploy-switchless.sh variant              # which model variant is on disk, and which this run serves
+#   ./deploy-switchless.sh --abliterated --phase weights --phase serve   # switch to the abliterated weights
+#   ./deploy-switchless.sh --official --phase weights --phase serve      # ... and back
 #   ./deploy-switchless.sh crash                # why the engine last died: exit code, its last words, OOM
 #   ./deploy-switchless.sh redeploy             # a new version of the recipe: fetch, rebuild, restart
 #   ./deploy-switchless.sh redeploy --pr 2      # ... from a pull request's head (merged with main)
@@ -69,6 +72,15 @@
 # ConnectX-7 hardware hairpin (networking/setup-nic-hairpin.sh), which this script does not configure;
 # HAIRPIN=1 adds them for a ring that has it. `--no-tuned` (TUNED=0) starts the service with the plain
 # arguments instead.
+#
+# MODEL_VARIANT picks the model's weights: `official` (the checkpoint as deepseek-ai ships it) or
+# `abliterated` (the same checkpoint with the wo_b attention-output tensors of layers 10-35 replaced by
+# drowzeys' "Keys" overlay, which removes the refusal behaviour). The overlay is one file plus an index
+# that redirects those tensors to it; the converter reads a directory of symlinks to the official
+# shards, so the variant costs no extra disk beyond the overlay. The two variants are different bytes,
+# so each gets its own weight files (rank<r>.dsw and rank<r>-abliterated.dsw) and switching re-cuts
+# them: `--abliterated --phase weights --phase serve`, and `--official` to go back. `variant` says
+# which is on disk. The Engram shards, the hash map and the gate are the same for both.
 #
 # Everything goes under one directory: the clone, the fleet file, the checkpoint, the weight files, the
 # Engram shards, the spill and the API key. Run it from where you want them, or set WORK=/somewhere. The
@@ -126,6 +138,16 @@ fi
 CKPT_REPO=${CKPT_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}
 CKPT_REV=${CKPT_REV:-}                               # empty: the repository's default revision
 CKPT=${CKPT:-$WORK/DeepSeek-V4.1-Flash-1017}         # the checkpoint's directory
+# The model's variant: official, or abliterated (the official checkpoint plus an overlay that replaces
+# the wo_b attention-output tensors of layers 10-35). The overlay is one file and an index that
+# redirects those 52 tensors to it; the view is a directory of symlinks to the official shards, so it
+# costs no disk. The two variants need different weight files, so switching re-cuts them.
+MODEL_VARIANT=${MODEL_VARIANT:-official}             # official | abliterated
+ABLIT_REPO=${ABLIT_REPO:-drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated}
+ABLIT_FILE=${ABLIT_FILE:-wo_b_l10_35_1017.safetensors}
+ABLIT_LAYERS=${ABLIT_LAYERS:-10-35}                  # the layers the overlay replaces
+ABLIT_DL=${ABLIT_DL:-$WORK/ckpt-ablit-overlay}       # where the overlay file is downloaded
+ABLIT_VIEW=${ABLIT_VIEW:-$WORK/ckpt-ablit}           # the checkpoint view the converter reads
 OUT=${OUT:-$WORK/rankfiles}                          # staging: one rank's files at a time
 FLEET=${FLEET:-$WORK/fleet.conf}                     # the fleet file the scripts read
 FLEET_SRC=${FLEET_SRC:-}                             # use this fleet file instead of the template
@@ -870,6 +892,108 @@ hf_cli() {
   command -v hf || command -v huggingface-cli
 }
 
+# ---------------------------------------------------------------- the model's variant
+
+# The checkpoint the converter reads: the official one, or the abliterated view over it.
+ckpt_for_convert() {
+  if [ "$MODEL_VARIANT" = abliterated ]; then printf '%s\n' "$ABLIT_VIEW"; else printf '%s\n' "$CKPT"; fi
+}
+
+# The weights' directory for a variant: the fleet file's, with the variant in the file name, so that
+# switching variants never overwrites the other one's 72 GiB files. RANK<r>_WEIGHTS is
+# .../weights/rank<r>.dsw, so this gives .../weights/rank<r>-abliterated.dsw.
+variant_weights() {  # rank
+  local p
+  p=$(fleet_rank "$(fleet_get "RANK$1_WEIGHTS")" "$1")
+  if [ "$MODEL_VARIANT" = official ]; then printf '%s\n' "$p"; return 0; fi
+  case $p in
+    *.dsw) printf '%s\n' "${p%.dsw}-$MODEL_VARIANT.dsw" ;;
+    *) printf '%s\n' "$p.$MODEL_VARIANT" ;;
+  esac
+}
+
+# The abliterated view: symlinks to every official file but the index, the overlay beside them, and an
+# index whose wo_b tensors of ABLIT_LAYERS point at the overlay. Idempotent; the overlay download
+# resumes. The official checkpoint must be complete first (--phase checkpoint).
+build_ablit_view() {
+  local hf f n
+  [ -f "$CKPT/model.safetensors.index.json" ] ||
+    die "the abliterated variant needs the official checkpoint: run --phase checkpoint first"
+  mkdir -p "$ABLIT_DL" "$ABLIT_VIEW"
+  if [ ! -f "$ABLIT_DL/$ABLIT_FILE" ]; then
+    hf=$(hf_cli) || die "no hf CLI: install huggingface_hub (INSTALL_DEPS=1)"
+    log "downloading the abliterated overlay $ABLIT_REPO/$ABLIT_FILE (1.0 GiB)"
+    # The repository is gated: the download needs a token, and the account must have accepted its
+    # Responsible Use Agreement on the model's page. Both are the operator's to do.
+    HF_HUB_ENABLE_HF_TRANSFER=1 "$hf" download "$ABLIT_REPO" "$ABLIT_FILE" --local-dir "$ABLIT_DL" ||
+      die "the overlay download failed. $ABLIT_REPO is gated: accept its Responsible Use Agreement at
+  https://huggingface.co/$ABLIT_REPO
+then log in on this box (hf auth login, or HF_TOKEN=hf_... in the environment) and re-run."
+  fi
+  [ -f "$ABLIT_DL/$ABLIT_FILE" ] || die "$ABLIT_DL/$ABLIT_FILE is not there after the download"
+  # Every official file but the index, as a symlink: the view costs no disk.
+  for f in "$CKPT"/*; do
+    n=$(basename "$f")
+    [ "$n" = model.safetensors.index.json ] && continue
+    [ -e "$ABLIT_VIEW/$n" ] || ln -s "$f" "$ABLIT_VIEW/$n"
+  done
+  [ -e "$ABLIT_VIEW/$ABLIT_FILE" ] || ln -s "$ABLIT_DL/$ABLIT_FILE" "$ABLIT_VIEW/$ABLIT_FILE"
+  # The index, with the wo_b tensors of ABLIT_LAYERS redirected to the overlay.
+  python3 - "$CKPT/model.safetensors.index.json" "$ABLIT_VIEW/model.safetensors.index.json" \
+    "$ABLIT_FILE" "$ABLIT_LAYERS" <<'PY' || die "could not write the abliterated index"
+import json, sys
+src, dst, overlay, layers = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+lo, hi = (int(x) for x in layers.split("-"))
+idx = json.load(open(src))
+wm = idx["weight_map"]
+changed = 0
+for key in list(wm):
+    parts = key.split(".")
+    if len(parts) >= 4 and parts[0] == "layers" and parts[2] == "attn" and parts[3] == "wo_b":
+        if lo <= int(parts[1]) <= hi:
+            wm[key] = overlay
+            changed += 1
+if changed == 0:
+    raise SystemExit(f"no wo_b tensors of layers {layers} in the index")
+json.dump(idx, open(dst, "w"))
+# The recipe's prepare-weights.sh expects 52 (26 layers x weight + scale). A different count means the
+# overlay does not cover what it was cut for, so say so rather than serve a half-abliterated model.
+print(f"abliterated index: {changed} wo_b tensors of layers {layers} -> {overlay}")
+if changed != 52:
+    print(f"WARNING: expected 52 wo_b tensors, redirected {changed}: the overlay may not cover every one",
+          file=sys.stderr)
+PY
+  step "abliterated view: $ABLIT_VIEW (symlinks to $CKPT, plus $ABLIT_FILE)"
+}
+
+# The variant's own marker, so that a switch re-cuts the weights and a repeat does not.
+variant_marker() { printf '%s\n' "$STATE/variant.$MODEL_VARIANT"; }
+
+# The variant the weights on disk were cut from, or "" when nothing says.
+weights_variant() {
+  local f
+  for f in "$STATE"/variant.*; do
+    [ -f "$f" ] || continue
+    printf '%s\n' "${f##*/variant.}"
+    return 0
+  done
+  printf '\n'
+}
+
+# Switching variants re-cuts the weights: the two are different bytes, and the phase's "already there"
+# check would otherwise keep the old ones. Called before the phase loop.
+variant_switch() {
+  local was
+  was=$(weights_variant)
+  [ "$was" = "$MODEL_VARIANT" ] && return 0
+  if [ -n "$was" ]; then
+    log "the model's variant changes: $was -> $MODEL_VARIANT (the weights are re-cut)"
+    rm -f "$STATE"/variant.* "$STATE/weights.done"
+  fi
+  mkdir -p "$STATE"
+  : > "$(variant_marker)"
+}
+
 phase_checkpoint() {
   local f have=1
   # inference/config.json is not optional: make_hashmap_stdlib.py reads the Engram geometry from it
@@ -959,16 +1083,19 @@ phase_build() {
 
 phase_weights() {
   load_fleet
-  local B=$SRC/engine/build/weights r out dst rel
+  local B=$SRC/engine/build/weights r out dst rel ckpt
   need_bins "$B/dsw_convert" "$B/dsw_verify"
   mkdir -p "$OUT"
   need_space "$OUT" 90 "staging"
+  # The abliterated variant converts the view over the official checkpoint, not the checkpoint itself.
+  if [ "$MODEL_VARIANT" = abliterated ]; then build_ablit_view; fi
+  ckpt=$(ckpt_for_convert)
 
-  log "the partition, from the checkpoint headers alone"
-  for r in 0 1 2 3; do "$B/dsw_convert" --ckpt "$CKPT" --rank "$r" --plan; done
+  log "the partition, from the checkpoint headers alone ($MODEL_VARIANT)"
+  for r in 0 1 2 3; do "$B/dsw_convert" --ckpt "$ckpt" --rank "$r" --plan; done
 
   for r in 0 1 2 3; do
-    dst=$(fleet_rank "$(fleet_get "RANK${r}_WEIGHTS")" "$r")
+    dst=$(variant_weights "$r")
     if [ "$r" = 0 ]; then
       # rank 0 writes its file where it belongs: no 78 GB copy across filesystems
       out=$(local_path "$dst")
@@ -979,9 +1106,9 @@ phase_weights() {
       mkdir -p "$(dirname "$out")"
       need_space "$(dirname "$out")" 80 "rank 0's weights"
       log "rank 0: cutting $out"
-      "$B/dsw_convert" --ckpt "$CKPT" --rank 0 --out "$out"
+      "$B/dsw_convert" --ckpt "$ckpt" --rank 0 --out "$out"
       step "rank 0: verifying every byte against the checkpoint"
-      "$B/dsw_verify" --ckpt "$CKPT" --file "$out" --threads 4
+      "$B/dsw_verify" --ckpt "$ckpt" --file "$out" --threads 4
       continue
     fi
     out=$OUT/rank$r.dsw
@@ -990,9 +1117,9 @@ phase_weights() {
       continue
     fi
     log "rank $r: cutting $out"
-    "$B/dsw_convert" --ckpt "$CKPT" --rank "$r" --out "$out"
+    "$B/dsw_convert" --ckpt "$ckpt" --rank "$r" --out "$out"
     step "rank $r: verifying every byte against the checkpoint"
-    "$B/dsw_verify" --ckpt "$CKPT" --file "$out" --threads 4
+    "$B/dsw_verify" --ckpt "$ckpt" --file "$out" --threads 4
     rel=$(remote_path "$dst")
     run_on "$r" "mkdir -p \$(dirname $rel)"
     copy_verified "$out" "$r" "$rel"
@@ -1339,15 +1466,16 @@ need_model_files() {
   for r in 0 1 2 3; do
     # rank 0's files are here; ranks 1-3's are on their own boxes, so ask each box (run_on: ssh for
     # r != 0). A path is written as the box sees it: remote_path for scp's side, local_path here.
+    # The weights are the variant's (variant_weights), so a switch asks for the files it will serve.
     if [ "$r" = 0 ]; then
-      w=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_WEIGHTS")" "$r")")
+      w=$(local_path "$(variant_weights "$r")")
       h=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_HASHMAP")" "$r")")
       e=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_ENGRAM")" "$r")")
       [ -f "$w" ] || missing+=("rank $r weights ($w)")
       [ -f "$h" ] || missing+=("rank $r Engram hash map ($h)")
       [ -f "$e/engram-l1-r${r}of4.bin" ] || missing+=("rank $r Engram shard ($e)")
     else
-      w=$(remote_path "$(fleet_rank "$(fleet_get "RANK${r}_WEIGHTS")" "$r")")
+      w=$(remote_path "$(variant_weights "$r")")
       h=$(remote_path "$(fleet_rank "$(fleet_get "RANK${r}_HASHMAP")" "$r")")
       e=$(remote_path "$(fleet_rank "$(fleet_get "RANK${r}_ENGRAM")" "$r")")
       run_on "$r" "[ -f $w ]" || missing+=("rank $r weights ($w)")
@@ -1357,7 +1485,7 @@ need_model_files() {
   done
   if [ ${#missing[@]} -gt 0 ]; then
     for r in "${missing[@]}"; do warn "missing: $r"; done
-    die "the model's files are not there: run ./deploy-switchless.sh --phase weights --phase engram --phase gate (or 'deploy' for every phase)"
+    die "the model's files are not there ($MODEL_VARIANT): run ./deploy-switchless.sh --phase weights --phase engram --phase gate (or 'deploy' for every phase)"
   fi
 }
 
@@ -1609,6 +1737,9 @@ instructions() {
   printf '  ./deploy-switchless.sh status     what it is doing, and the boxes\n'
   printf '  ./deploy-switchless.sh logs       the last lines of its logs\n'
   printf '  ./deploy-switchless.sh crash      why the engine last died: exit code, its last words, OOM\n'
+  printf '  ./deploy-switchless.sh variant    which model variant is on disk, and which this run serves\n'
+  printf '  ./deploy-switchless.sh --abliterated --phase weights --phase serve   switch to the abliterated weights\n'
+  printf '  ./deploy-switchless.sh --official --phase weights --phase serve      ... and back to the official ones\n'
   printf '  ./deploy-switchless.sh redeploy   a new version of the recipe: fetch, rebuild, restart\n'
   printf '  ./deploy-switchless.sh redeploy --repo URL --ref BRANCH   ... from another repository\n'
   printf '  ./deploy-switchless.sh redeploy --vision           ... with the image encoder\n'
@@ -1635,15 +1766,23 @@ main() {
       --no-vision) VISION=0; shift ;;
       --tuned) TUNED=1; shift ;;
       --no-tuned) TUNED=0; shift ;;
+      --official) MODEL_VARIANT=official; shift ;;
+      --abliterated) MODEL_VARIANT=abliterated; shift ;;
+      --variant) MODEL_VARIANT=$2; shift 2 ;;
       --list) printf '%s\n' "${PHASES[@]}"; exit 0 ;;
       -h | --help) usage 0; exit 0 ;;
       deploy | all) CMD=deploy; shift ;;
-      start | stop | restart | status | logs | crash | redeploy | key) CMD=$1; shift ;;
+      start | stop | restart | status | logs | crash | redeploy | key | variant) CMD=$1; shift ;;
       *) usage 2; exit 2 ;;
     esac
   done
 
   mkdir -p "$STATE"
+
+  case $MODEL_VARIANT in
+    official | abliterated) ;;
+    *) die "MODEL_VARIANT='$MODEL_VARIANT' is not one this script knows (official | abliterated)" ;;
+  esac
 
   if [ -n "$CMD" ]; then
     case $CMD in
@@ -1684,6 +1823,25 @@ main() {
         printf 'Authorization: Bearer %s\n' "$(cat "$k")"
         exit 0
         ;;
+      variant)
+        # What is on disk, and what this run would serve. Changing it is --abliterated / --official.
+        local was
+        was=$(weights_variant)
+        printf 'this run:   %s\n' "$MODEL_VARIANT"
+        printf 'on disk:    %s\n' "${was:-unknown (no weights cut by this script yet)}"
+        if [ "$MODEL_VARIANT" = abliterated ]; then
+          printf 'overlay:    %s/%s\n' "$ABLIT_DL" "$ABLIT_FILE"
+          printf 'view:       %s\n' "$ABLIT_VIEW"
+        fi
+        if [ -r "$FLEET" ] && [ -r "$SRC/engine/server/fleet.sh" ]; then
+          load_fleet
+          printf 'weights:    %s\n' "$(variant_weights 0)"
+        fi
+        if [ -n "$was" ] && [ "$was" != "$MODEL_VARIANT" ]; then
+          printf '\nswitch: ./deploy-switchless.sh --%s --phase weights --phase serve\n' "$MODEL_VARIANT"
+        fi
+        exit 0
+        ;;
       *) service_cmd "$CMD"; exit 0 ;;
     esac
   fi
@@ -1693,6 +1851,9 @@ main() {
     instructions
     exit 0
   fi
+
+  # A variant switch re-cuts the weights, so it runs here, before the phase loop's markers are read.
+  variant_switch
 
   in_list() {  # x list...
     local x=$1 y
