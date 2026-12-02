@@ -13,6 +13,7 @@
 #   ./deploy-switchless.sh deploy               # every phase, in order (the first run: hours, 475 GB)
 #   ./deploy-switchless.sh start|stop|restart   # the service
 #   ./deploy-switchless.sh status|logs          # what it is doing, its last log lines
+#   ./deploy-switchless.sh key                  # the API key, as an Authorization header
 #   ./deploy-switchless.sh crash                # why the engine last died: exit code, its last words, OOM
 #   ./deploy-switchless.sh redeploy             # a new version of the recipe: fetch, rebuild, restart
 #   ./deploy-switchless.sh redeploy --pr 2      # ... from a pull request's head (merged with main)
@@ -1414,8 +1415,9 @@ phase_serve() {
   echo
   step "a chat completion"
   curl -s -m 120 "$url/chat/completions" -H @"$WORK/api-key.header" -H 'Content-Type: application/json' \
-    -d '{"messages":[{"role":"user","content":"Reply with one word: pong"}],"max_tokens":20}'
+    -d "{\"model\":\"$MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with one word: pong\"}],\"max_tokens\":20}"
   echo
+  step "the API key is in $key (Authorization: Bearer \$(cat $key))"
   local a
   for a in $addrs; do
     [ "$a" = "$first" ] && continue
@@ -1636,7 +1638,7 @@ main() {
       --list) printf '%s\n' "${PHASES[@]}"; exit 0 ;;
       -h | --help) usage 0; exit 0 ;;
       deploy | all) CMD=deploy; shift ;;
-      start | stop | restart | status | logs | crash | redeploy) CMD=$1; shift ;;
+      start | stop | restart | status | logs | crash | redeploy | key) CMD=$1; shift ;;
       *) usage 2; exit 2 ;;
     esac
   done
@@ -1675,6 +1677,13 @@ main() {
       status) service_cmd status; exit $? ;;
       crash) crash; exit 0 ;;
       stop) service_stop; exit 0 ;;
+      key)
+        # The front-end authenticates every request against this file (service.sh --api-key-file).
+        local k=$WORK/api-key
+        [ -s "$k" ] || die "no API key yet: $k (--phase serve writes one)"
+        printf 'Authorization: Bearer %s\n' "$(cat "$k")"
+        exit 0
+        ;;
       *) service_cmd "$CMD"; exit 0 ;;
     esac
   fi

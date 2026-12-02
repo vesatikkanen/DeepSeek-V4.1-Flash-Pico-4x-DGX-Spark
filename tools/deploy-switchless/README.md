@@ -215,11 +215,29 @@ before it lands:
 ./tools/deploy-switchless/deploy-switchless.sh restart    # stop, then start with this script's settings
 ./tools/deploy-switchless/deploy-switchless.sh status     # what it is doing, and the boxes
 ./tools/deploy-switchless/deploy-switchless.sh logs       # the last lines of service, rank 0, front-end, encoder
+./tools/deploy-switchless/deploy-switchless.sh key        # the API key, as an Authorization header
 ./tools/deploy-switchless/deploy-switchless.sh crash      # why the engine last died
 ```
 
 `start` is idempotent: a service already serving with these settings is left alone, because a restart
 drops the requests in flight. One serving with *other* settings is restarted, so the settings here win.
+
+### Calling it
+
+The front-end authenticates every request against `$WORK/api-key`, which `--phase serve` writes once
+(`openssl rand -hex 24`) and `service.sh` passes to `dsfront` as `--api-key-file`. `key` prints it as the
+header to send:
+
+```bash
+KEY=$(./tools/deploy-switchless/deploy-switchless.sh key)
+curl -H "$KEY" http://192.168.2.101:8888/v1/models
+curl -H "$KEY" -H 'Content-Type: application/json' http://192.168.2.101:8888/v1/chat/completions \
+  -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"hi"}]}'
+```
+
+`model` is required and must equal `MODEL_NAME` (`DeepSeek-V4.1-Flash-1017`): the front-end answers
+`400 model must be a non-empty string` without it and `404 model_not_found` with another name. A wrong
+key is `401 invalid API key`.
 
 ### When a request fails while the engine restarts
 
