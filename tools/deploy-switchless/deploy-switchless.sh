@@ -1322,12 +1322,23 @@ need_model_files() {
   load_fleet
   local r w h e missing=()
   for r in 0 1 2 3; do
-    w=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_WEIGHTS")" "$r")")
-    h=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_HASHMAP")" "$r")")
-    e=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_ENGRAM")" "$r")")
-    [ -f "$w" ] || missing+=("rank $r weights ($w)")
-    [ -f "$h" ] || missing+=("rank $r Engram hash map ($h)")
-    [ -f "$e/engram-l1-r${r}of4.bin" ] || missing+=("rank $r Engram shard ($e)")
+    # rank 0's files are here; ranks 1-3's are on their own boxes, so ask each box (run_on: ssh for
+    # r != 0). A path is written as the box sees it: remote_path for scp's side, local_path here.
+    if [ "$r" = 0 ]; then
+      w=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_WEIGHTS")" "$r")")
+      h=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_HASHMAP")" "$r")")
+      e=$(local_path "$(fleet_rank "$(fleet_get "RANK${r}_ENGRAM")" "$r")")
+      [ -f "$w" ] || missing+=("rank $r weights ($w)")
+      [ -f "$h" ] || missing+=("rank $r Engram hash map ($h)")
+      [ -f "$e/engram-l1-r${r}of4.bin" ] || missing+=("rank $r Engram shard ($e)")
+    else
+      w=$(remote_path "$(fleet_rank "$(fleet_get "RANK${r}_WEIGHTS")" "$r")")
+      h=$(remote_path "$(fleet_rank "$(fleet_get "RANK${r}_HASHMAP")" "$r")")
+      e=$(remote_path "$(fleet_rank "$(fleet_get "RANK${r}_ENGRAM")" "$r")")
+      run_on "$r" "[ -f $w ]" || missing+=("rank $r weights ($w)")
+      run_on "$r" "[ -f $h ]" || missing+=("rank $r Engram hash map ($h)")
+      run_on "$r" "[ -f $e/engram-l1-r${r}of4.bin ]" || missing+=("rank $r Engram shard ($e)")
+    fi
   done
   if [ ${#missing[@]} -gt 0 ]; then
     for r in "${missing[@]}"; do warn "missing: $r"; done
