@@ -1429,6 +1429,12 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         let app2 = app.clone();
         let text = p.prompt.clone();
         let parts = p.prediction.clone();
+        // The engine keeps fewer sessions than this table does (its store is sized in GiB, this table
+        // in sessions), so a session it evicted is one this table still believes in: the next turn
+        // plans a prefix reuse against state that is gone, the engine starts cold, and the prompt is
+        // read again. Trim to what the engine can hold, so the reuse this table plans is one the
+        // engine can honour.
+        let engine_max = info.max_sessions as usize;
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
             let mut pred: Vec<u32> = Vec::new();
@@ -1444,6 +1450,16 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
             let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let mut released = released;
+            let trimmed = t.trim_to(engine_max, plan.session_id);
+            if !trimmed.is_empty() {
+                eprintln!(
+                    "sessions: trimmed {} to the engine's {engine_max} ({} held); the oldest were released",
+                    trimmed.len(),
+                    t.len()
+                );
+            }
+            released.extend(trimmed);
             (plan, released, pred)
         })
         .await
@@ -1654,7 +1670,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         .zip(&enc.hashes)
         .map(|((&st, &r), &h)| (st as usize, r, h))
         .collect();
-    let (plan, released) = app.sessions.lock().unwrap().plan_images(&ids, &img_sigs);
+    let (plan, released) = {
+        let mut t = app.sessions.lock().unwrap();
+        let (plan, released) = t.plan_images(&ids, &img_sigs);
+        let mut released = released;
+        // as in `start`: trim to what the engine can hold, so a planned reuse is one it can honour
+        released.extend(t.trim_to(info.max_sessions as usize, plan.session_id));
+        (plan, released)
+    };
     for s in released {
         app.engine.release(s);
     }

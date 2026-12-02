@@ -276,6 +276,39 @@ Two rules now catch it, both in `frontend/src/guard.rs`:
 makes. A bounded line buffer makes the result independent of token and engine batch boundaries. A detected stall
 cancels the request and reports it, as the other loop guards do. All of them remain disabled by `--no-loop-guard`.
 
+### A stall in reasoning is recovered, not ended
+
+A detected stall used to cancel the request and return an error, so the client saw "the model stopped before
+finishing" and had to ask again by hand. It is now recoverable: the frontend closes the think block and submits the
+conversation again — the prompt it was given, the reasoning it wrote (bounded to 8 KiB and cut at a line boundary,
+since the tail is what the guard found degenerate), and `THINK_END` — so the model has to answer or call a tool. The
+continuation is a new request with its own session; the stalled one is retired and its pass goes back to the gate
+first. Both the streaming and the non-streaming path recover; an image request does not, because its continuation
+would carry placeholders without rows. A repeated-output loop is still terminal: only the reasoning stall has a
+continuation known to be worth trying.
+
+| setting | default | what it does |
+|---|---|---|
+| `--stall-recoveries N` | 3 | how many times a stall is recovered; 0 restores the old behaviour |
+
+### A long-running service slows down: the frontend kept more sessions than the engine
+
+After a few days of heavy use, prompt processing gets slow and a restart makes it snappy again. The cause is a
+sizing mismatch, not a leak.
+
+The engine's session store is sized in GiB (`--session-gib`, default 12) and keeps at most
+`budget / 64 MiB` sessions — about 180 at the default. The frontend's table was a fixed 256 sessions and 16M tokens.
+So the frontend kept planning prefix reuse against sessions the engine had already evicted: the engine started cold,
+the prompt was read again, and every revisit paid a full prefill. Our own soak measured it — 41 of 90 revisits found
+their session evicted and started cold, and a cold prefill of a 150k session takes 16–20 s.
+
+The frontend now trims its table to the `max_sessions` the engine reports in its `HELLO`, dropping the least recently
+used idle sessions and releasing them, so the reuse it plans is one the engine can honour. It logs
+`sessions: trimmed N to the engine's M` when it does.
+
+This is a mitigation, not a cure: the engine still evicts when its store fills, and a session that is genuinely gone
+still starts cold. What it removes is the frontend believing in state that is not there.
+
 ---
 
 # v1 (public before 2026-11-19)
