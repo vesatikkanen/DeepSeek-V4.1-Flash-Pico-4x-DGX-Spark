@@ -11,7 +11,7 @@ use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, ReasoningStall, StopMatcher, LINE_WINDOW_TOKENS};
 use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use crate::pyjson::truthy;
-use crate::session::SessionTable;
+use crate::session::{Plan, SessionTable};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,10 +47,20 @@ pub struct ServerConfig {
     pub default_thinking: bool,
     pub default_temperature: f32,
     pub default_top_p: f32,
+    /// Default for `top_k` when a request names none. 0 is the nucleus alone, which is not the
+    /// family's sampler: the model card's recommended sampling is temperature 1.0, top_p 1.0, and the
+    /// kit's own serve takes a top-k (20). A client that sends neither top_p nor top_k then samples
+    /// the way the model was tuned, instead of over the whole vocabulary.
+    pub default_top_k: u32,
     pub loop_guard: Option<LoopGuard>,
     /// How many times a reasoning stall is recovered by closing the think block and continuing
     /// (`--stall-recoveries`, 3). 0: a stall ends the request, as before.
     pub stall_recoveries: u32,
+    /// Stream tool-call names and argument JSON as they arrive (`--stream-tool-args`).
+    pub stream_tool_args: bool,
+    /// Ask the engine to cache ordinary image prefixes (`--image-prefix-cache`, or
+    /// DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1). The engine has to have it on too.
+    pub image_prefix_cache: bool,
     pub tokenize_threads: usize,
     /// Write each request, its prompt and its ids here, and at its end the output's ids (debugging and
     /// bench traces; holds conversation text).
@@ -73,6 +83,25 @@ pub struct ServerConfig {
 /// The default body limit: 64 MiB, which holds a 1M-token prompt several times over. Image and video
 /// requests may need more (--max-body-mb); see docs/vision.md for what a large body costs in memory.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 << 20;
+
+/// Monotonic counters for /metrics (sparkDash reads them as `tensorfold:*`).
+///
+/// By @100menotu001, from Picom-code/pico-dgx-ds4#12; carried onto this branch unchanged.
+///
+/// `CACHED_TOTAL` counts the prompt tokens whose KV was reused, and those sit *inside*
+/// `PROMPT_TOTAL` (see `Done::cached_tokens`): sparkDash derives prefill as `prompt - cached`,
+/// so the two are a subset relation, never a partition. The clamp at the update site keeps that
+/// true even if an engine ever reports a reuse length past the prompt it was handed.
+static GEN_TOTAL: AtomicU64 = AtomicU64::new(0);
+static PROMPT_TOTAL: AtomicU64 = AtomicU64::new(0);
+static CACHED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TTFT_US_SUM: AtomicU64 = AtomicU64::new(0);
+static TTFT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Prefill time as the engine measured it (`Done::prefill_us`: prefill started -> first token),
+/// over completed requests. TTFT is not that quantity (it also covers the gate and the submit round
+/// trip), so the prefill rate divides the computed tokens, `prompt - cached`, by these.
+static PREFILL_US_SUM: AtomicU64 = AtomicU64::new(0);
+static PREFILL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Bounded in-memory LRU cache of ViT-encoded inline images (`data:` / base64 only, never remote URLs)
 /// so multi-turn image follow-ups skip the ~500 ms ViT encoder round-trip.
@@ -211,6 +240,17 @@ impl App {
         }
     }
 
+    fn release_sessions(&self, ids: Vec<u64>) {
+        for id in ids {
+            self.engine.release(id);
+        }
+    }
+
+    fn text_terminal(&self, session_id: u64, base_session_id: u64, failed: bool) {
+        let released = self.sessions.lock().unwrap().terminal(session_id, base_session_id, failed);
+        self.release_sessions(released);
+    }
+
     fn random_hex(&self, n: usize) -> String {
         // splitmix64 over time and a counter: ids only need to be unique
         let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
@@ -233,6 +273,7 @@ pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
     let routes = Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model_by_id))
         .route("/v1/chat/completions", post(chat))
@@ -361,6 +402,32 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "engine not connected\n").into_response()
     }
+}
+
+/// The `/metrics` body: the two gauges, the counters and the summaries, in the Prometheus text
+/// exposition format. Built from the statics alone, so a test reads the exposition without a server.
+///
+/// By @100menotu001, from Picom-code/pico-dgx-ds4#12; carried onto this branch unchanged.
+fn metrics_body(running: u32, waiting: u32) -> String {
+    format!(
+        "# TYPE tensorfold:requests_running gauge\ntensorfold:requests_running {running}\n\
+# TYPE tensorfold:requests_waiting gauge\ntensorfold:requests_waiting {waiting}\n\
+# TYPE tensorfold:generation_tokens_total counter\ntensorfold:generation_tokens_total {}\n\
+# TYPE tensorfold:prompt_tokens_total counter\ntensorfold:prompt_tokens_total {}\n\
+# TYPE tensorfold:prompt_tokens_cached_total counter\ntensorfold:prompt_tokens_cached_total {}\n\
+# TYPE tensorfold:time_to_first_token_seconds summary\ntensorfold:time_to_first_token_seconds_sum {}\ntensorfold:time_to_first_token_seconds_count {}\n\
+# TYPE tensorfold:request_prefill_seconds summary\ntensorfold:request_prefill_seconds_sum {}\ntensorfold:request_prefill_seconds_count {}\n",
+        GEN_TOTAL.load(Ordering::Relaxed), PROMPT_TOTAL.load(Ordering::Relaxed), CACHED_TOTAL.load(Ordering::Relaxed),
+        TTFT_US_SUM.load(Ordering::Relaxed) as f64 / 1e6, TTFT_COUNT.load(Ordering::Relaxed),
+        PREFILL_US_SUM.load(Ordering::Relaxed) as f64 / 1e6, PREFILL_COUNT.load(Ordering::Relaxed)
+    )
+}
+
+/// Load gauges for the pipeline scheduler and sparkDash, under the names the TensorFold serve used
+/// (`tensorfold:requests_running`, `tensorfold:requests_waiting`). Unauthenticated, like /health.
+async fn metrics(State(app): State<Arc<App>>) -> Response {
+    let (running, waiting) = app.gate.load();
+    (StatusCode::OK, [("content-type", "text/plain; version=0.0.4")], metrics_body(running, waiting)).into_response()
 }
 
 fn model_object(app: &App) -> Value {
@@ -971,7 +1038,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         }
     }
     let top_k = match r.get("top_k").filter(|v| !v.is_null()) {
-        None => 0u32,
+        None => cfg.default_top_k,
         Some(v) => match num_i64(v) {
             Some(k) if k >= 0 => k as u32,
             _ => return Err("top_k must be a non-negative integer".into()),
@@ -1184,6 +1251,8 @@ struct Gen {
     _pass: Pass,
     req_id: u64,
     session_id: u64,
+    /// the session this one was forked from, if any (PR #29's terminal callback releases it)
+    base_session_id: u64,
     prompt_text: String,
     prompt_ids: Vec<u32>,
     /// Non-empty for vision sessions: `(start, rows, hash)` spans for collision-free prefix reuse.
@@ -1224,6 +1293,7 @@ impl Gen {
             match ev {
                 EngineEvent::Tokens(t) => {
                     self.first_token.get_or_insert_with(Instant::now);
+                    GEN_TOTAL.fetch_add(t.ids.len() as u64, Ordering::Relaxed);
                     let k_top = self.n_top_logprobs as usize;
                     for (idx, &id) in t.ids.iter().enumerate() {
                         self.ids.push(id);
@@ -1281,7 +1351,7 @@ impl Gen {
                                 match d {
                                     Delta::Reasoning(text) => stalled |= guard.push(text),
                                     // a call is the progress a stall never makes
-                                    Delta::ToolCall(..) => guard.reset(),
+                                    Delta::ToolCall(..) | Delta::ToolCallStart(..) => guard.reset(),
                                     _ => {}
                                 }
                             }
@@ -1313,8 +1383,7 @@ impl Gen {
                 EngineEvent::Done(d) => {
                     self.done = true;
                     if d.reason == DoneReason::Error {
-                        self.app.sessions.lock().unwrap().abandon(self.session_id);
-                        self.app.engine.release(self.session_id);
+                        self.app.text_terminal(self.session_id, self.base_session_id, true);
                         return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
                     }
                     if self.stopped.is_none() {
@@ -1324,11 +1393,9 @@ impl Gen {
                     // Malformed protocol is a model-output error, never assistant text: answering
                     // with the raw DSML as prose is what leaked it to the client.
                     if let Some(e) = self.parser.protocol_error() {
-                        self.app.sessions.lock().unwrap().abandon(self.session_id);
-                        self.app.engine.release(self.session_id);
+                        self.app.text_terminal(self.session_id, self.base_session_id, true);
                         return Some(Err(format!("malformed model output protocol: {e}")));
-                    }
-                    let finish = if self.parser.tool_calls_seen() > 0 {
+                    }                    let finish = if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
                     } else if let Some(f) = self.stopped {
                         f
@@ -1344,13 +1411,24 @@ impl Gen {
                         _ => 0,
                     };
                     if self.img_sigs.is_empty() {
-                        self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                        let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                        self.app.release_sessions(released);
                     } else {
-                        self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
+                        let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
+                        self.app.release_sessions(released);
                     }
-                    let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
+                    // cached is the reused prefix of the prompt, not an extra counter: sparkDash
+                    // derives prefill as prompt - cached, so clamp instead of letting it exceed.
+                    let prompt = self.prompt_ids.len();
+                    let usage = Usage { prompt, cached: d.cached_tokens.min(prompt as u32), completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
+                    PROMPT_TOTAL.fetch_add(usage.prompt as u64, Ordering::Relaxed);
+                    CACHED_TOTAL.fetch_add(usage.cached as u64, Ordering::Relaxed);
+                    TTFT_US_SUM.fetch_add((ttft * 1e6) as u64, Ordering::Relaxed);
+                    TTFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                    PREFILL_US_SUM.fetch_add(d.prefill_us, Ordering::Relaxed);
+                    PREFILL_COUNT.fetch_add(1, Ordering::Relaxed);
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
@@ -1416,10 +1494,27 @@ impl Drop for Gen {
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
             if self.img_sigs.is_empty() {
-                self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                self.app.release_sessions(released);
             } else {
-                self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
+                let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
+                self.app.release_sessions(released);
             }
+        }
+    }
+}
+
+/// Owns a plan until its terminal callback is registered with a successful submission.
+struct PlannedText {
+    app: Arc<App>,
+    plan: Plan,
+    submitted: bool,
+}
+
+impl Drop for PlannedText {
+    fn drop(&mut self) {
+        if !self.submitted {
+            self.app.text_terminal(self.plan.session_id, self.plan.base_session_id, true);
         }
     }
 }
@@ -1432,7 +1527,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     if !p.images.is_empty() {
         return start_images(app, p, pass, info).await;
     }
-    let (plan, released, prediction) = {
+    let (mut reservation, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let parts = p.prediction.clone();
@@ -1467,17 +1562,16 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
                 );
             }
             released.extend(trimmed);
-            (plan, released, pred)
+            drop(t);
+            app2.release_sessions(released);
+            (PlannedText { app: app2, plan, submitted: false }, pred)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
-    for s in released {
-        app.engine.release(s);
-    }
+    let plan = &mut reservation.plan;
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
-        app.sessions.lock().unwrap().abandon(plan.session_id);
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_request_error".into(),
@@ -1510,13 +1604,16 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         images: None,
         prediction,
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
-        Ok(x) => x,
-        Err(e) => {
-            app.sessions.lock().unwrap().abandon(plan.session_id);
-            return Err(unavailable(e));
+    let app_for_done = Arc::downgrade(app);
+    let session_id = plan.session_id;
+    let base_session_id = plan.base_session_id;
+    let on_done = move |reason| {
+        if let Some(app) = app_for_done.upgrade() {
+            app.text_terminal(session_id, base_session_id, reason == DoneReason::Error);
         }
     };
+    let (req_id, rx) = app.engine.submit_with_done(submit, Some(Box::new(on_done))).map_err(unavailable)?;
+    reservation.submitted = true;
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
     eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.len()));
     Ok(Gen {
@@ -1524,13 +1621,15 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         _pass: pass,
         req_id,
         session_id: plan.session_id,
+        base_session_id: plan.base_session_id,
         prompt_text: p.prompt.clone(),
-        prompt_ids: plan.ids,
+        prompt_ids: std::mem::take(&mut plan.ids),
         img_sigs: Vec::new(),
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
+        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone())
+            .stream_args(app.cfg.stream_tool_args && p.stream),
         dec: StreamDecoder::default(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
@@ -1677,17 +1776,45 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         .zip(&enc.hashes)
         .map(|((&st, &r), &h)| (st as usize, r, h))
         .collect();
-    let (plan, released) = {
-        let mut t = app.sessions.lock().unwrap();
-        let (plan, released) = t.plan_images(&ids, &img_sigs);
-        let mut released = released;
-        // as in `start`: trim to what the engine can hold, so a planned reuse is one it can honour
-        released.extend(t.trim_to(info.max_sessions as usize, plan.session_id));
-        (plan, released)
+    // The engine's ordinary image prefix cache is opt-in on both sides: the engine reads the same
+    // variable (serve.cpp `ordinary_image_cache_enabled`), and a request that does not set the bit is
+    // served exactly as before. service.sh does not pass its environment to dsfront, so the deploy
+    // script uses --image-prefix-cache.
+    let cache_flag = if app.cfg.image_prefix_cache
+        || std::env::var("DSGB10_ORDINARY_IMAGE_PREFIX_CACHE").as_deref() == Ok("1")
+    {
+        let disk = std::env::var("DSGB10_ORDINARY_IMAGE_DURABLE").as_deref() == Ok("1");
+        crate::protocol::FLAG_IMAGE_CACHE | if disk { crate::protocol::FLAG_DURABLE_IMAGE_CACHE } else { 0 }
+    } else {
+        0
     };
-    for s in released {
-        app.engine.release(s);
-    }
+    let (mut reservation, _released) = {
+        let app2 = app.clone();
+        let ids2 = ids.clone();
+        let sigs = img_sigs.clone();
+        let engine_max = info.max_sessions as usize;
+        tokio::task::spawn_blocking(move || {
+            let mut t = app2.sessions.lock().unwrap();
+            let (plan, released) = t.plan_images(&ids2, &sigs);
+            let mut released = released;
+            // as in `start`: trim to what the engine can hold, so a planned reuse is one it can honour
+            let trimmed = t.trim_to(engine_max, plan.session_id);
+            if !trimmed.is_empty() {
+                eprintln!(
+                    "sessions: trimmed {} to the engine's {engine_max} ({} held); the oldest were released",
+                    trimmed.len(),
+                    t.len()
+                );
+            }
+            released.extend(trimmed);
+            drop(t);
+            app2.release_sessions(released);
+            (PlannedText { app: app2, plan, submitted: false }, ())
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+    };
+    let plan = &mut reservation.plan;
     let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
@@ -1704,6 +1831,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         max_new_tokens: max_new,
         flags: FLAG_KEEP
             | crate::protocol::FLAG_IMAGES
+            | cache_flag
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 },
@@ -1714,13 +1842,18 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         images: Some(crate::vision::payload(&starts, enc)),
         prediction: Vec::new(),
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
-        Ok(x) => x,
-        Err(e) => {
-            app.sessions.lock().unwrap().abandon(plan.session_id);
-            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
+    let app_for_done = Arc::downgrade(app);
+    let session_id = plan.session_id;
+    let base_session_id = plan.base_session_id;
+    let on_done = move |reason| {
+        if let Some(app) = app_for_done.upgrade() {
+            app.text_terminal(session_id, base_session_id, reason == DoneReason::Error);
         }
     };
+    let (req_id, rx) = app.engine.submit_with_done(submit, Some(Box::new(on_done))).map_err(|e| {
+        ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e)
+    })?;
+    reservation.submitted = true;
     eprintln!(
         "req {req_id} images: {n_images} ({n_rows} rows, {cached_imgs} cached), encoder {encoder_ms:.0} ms; prompt {} ids; session {} (base {}, reused {})",
         ids.len(),
@@ -1733,13 +1866,15 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         _pass: pass,
         req_id,
         session_id: plan.session_id,
+        base_session_id: plan.base_session_id,
         prompt_text: p.prompt.clone(),
         prompt_ids: ids,
         img_sigs,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
+        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone())
+            .stream_args(app.cfg.stream_tool_args && p.stream),
         dec: StreamDecoder::default(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
@@ -1818,6 +1953,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     // non-streaming
     let thinking = p.mode == ThinkingMode::Thinking;
     let (mut reasoning, mut content, mut calls, mut lp_all) = (String::new(), String::new(), Vec::new(), Vec::new());
+    let mut streamed_calls = HashMap::<usize, usize>::new();
     let mut p = p;
     let mut pass = Some(pass);
     let mut attempt = 0u32;
@@ -1839,6 +1975,19 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
                     Delta::ToolCall(_, name, args) => {
                         if p.parallel_tool_calls || calls.is_empty() {
                             calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args));
+                        }
+                    }
+                    Delta::ToolCallStart(i, name) => {
+                        if p.parallel_tool_calls || calls.is_empty() {
+                            let pos = calls.len();
+                            calls.push(tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, String::new()));
+                            streamed_calls.insert(i, pos);
+                        }
+                    }
+                    Delta::ToolArgs(i, piece) => {
+                        if let Some(&pos) = streamed_calls.get(&i) {
+                            let args = calls[pos]["function"]["arguments"].as_str().unwrap_or_default().to_owned();
+                            calls[pos]["function"]["arguments"] = json!(format!("{args}{piece}"));
                         }
                     }
                 }
@@ -1950,6 +2099,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
             let mut out_lp = Vec::new();
             let mut jfilter = JsonFenceFilter::new(p.json_mode);
             let mut emitted_calls = 0usize;
+            let mut accepted_calls = HashSet::<usize>::new();
             let mut stalled = false;
             loop {
                 let end = gen.next(&mut out, &mut out_lp).await;
@@ -1975,6 +2125,26 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                             }
                             emitted_calls += 1;
                             json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
+                        }
+                        Delta::ToolCallStart(i, name) => {
+                            if !p.parallel_tool_calls && emitted_calls >= 1 {
+                                continue;
+                            }
+                            emitted_calls += 1;
+                            accepted_calls.insert(i);
+                            json!({"tool_calls": [tool_call_json(
+                                app.cfg.encoding,
+                                Some(i),
+                                app.random_hex(24),
+                                &name,
+                                String::new()
+                            )]})
+                        }
+                        Delta::ToolArgs(i, args) => {
+                            if !accepted_calls.contains(&i) {
+                                continue;
+                            }
+                            json!({"tool_calls": [{"index": i, "function": {"arguments": args}}]})
                         }
                     };
                     let lp = step_lp.take().unwrap_or(Value::Null);
@@ -2053,8 +2223,11 @@ pub(crate) mod tests {
             default_thinking: false,
             default_temperature: 1.0,
             default_top_p: 0.95,
+            default_top_k: 20,
             loop_guard: None,
             stall_recoveries: 3,
+            stream_tool_args: false,
+            image_prefix_cache: false,
             tokenize_threads: 1,
             dump_dir: None,
             hold: Duration::from_secs(600),

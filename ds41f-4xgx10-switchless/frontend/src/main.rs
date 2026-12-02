@@ -25,9 +25,15 @@ fn usage() -> ! {
                                 to the engine as drafts (an engine with DSGB10_COPY=1 only; off: ignored)
       --prediction-max N        the most prediction tokens sent: 65536
       --temperature T --top-p P sampling defaults: 1.0 and 0.95
+      --top-k K                  sampling default for top_k: 20 (0 = the nucleus alone, which is not
+                                the family's sampler; the model card's is T 1.0, top_p 1.0, top_k 20)
       --no-loop-guard           do not stop repetition loops
-    --stall-recoveries N      how many times a stall in reasoning is recovered by closing the think
-    block and continuing, instead of ending the request: 3 (0 restores the old behaviour)
+      --stall-recoveries N      how many times a stall in reasoning is recovered by closing the think
+                                block and continuing, instead of ending the request: 3 (0 restores the
+                                old behaviour)
+      --stream-tool-args        stream tool-call names and argument JSON as they arrive (default off)
+      --image-prefix-cache      ask the engine to reuse cached image prefixes (the engine needs
+                                DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1 too; default off)
       --dump-dir DIR            write each request, prompt and ids to DIR, and at its end the output's
                                 ids (N.out.json; debugging and bench traces)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
@@ -136,8 +142,11 @@ fn serve(args: &[String]) {
         default_thinking: default_thinking(args),
         default_temperature: parse_opt(args, "--temperature", 1.0f32),
         default_top_p: parse_opt(args, "--top-p", 0.95f32),
+        default_top_k: parse_opt(args, "--top-k", 20u32),
         loop_guard: if args.iter().any(|a| a == "--no-loop-guard") { None } else { Some(Default::default()) },
-    stall_recoveries: parse_opt(args, "--stall-recoveries", 3u32),
+        stall_recoveries: parse_opt(args, "--stall-recoveries", 3u32),
+        stream_tool_args: args.iter().any(|a| a == "--stream-tool-args"),
+        image_prefix_cache: args.iter().any(|a| a == "--image-prefix-cache"),
         tokenize_threads: parse_opt(args, "--tokenize-threads", 8usize).max(1),
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", 600u64)),
@@ -506,6 +515,9 @@ fn enccheck(args: &[String]) {
                             Delta::Reasoning(s) => r.push_str(&s),
                             Delta::Content(s) => ct.push_str(&s),
                             Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                            Delta::ToolCallStart(..) | Delta::ToolArgs(..) => {
+                                report(&name, "unexpected streamed tool arguments".into())
+                            }
                         }
                     }
                     if r != m.reasoning_content || ct != m.content || calls != m.tool_calls {

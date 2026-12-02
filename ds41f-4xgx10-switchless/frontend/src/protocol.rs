@@ -31,6 +31,10 @@ pub const FLAG_IMAGES: u32 = 8;
 pub const FLAG_PREDICTION: u32 = 16;
 /// Wave 11: force exact sampling (disable RELAX_P) for structured JSON response_format requests.
 pub const FLAG_EXACT: u32 = 32;
+/// Opt into the ordinary connection-scoped RAM image cache when the engine also enables it.
+/// (PR #31 took bit 16 before `FLAG_PREDICTION` existed; it moves to 64 so the two do not collide.)
+pub const FLAG_IMAGE_CACHE: u32 = 64;
+pub const FLAG_DURABLE_IMAGE_CACHE: u32 = 128;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;

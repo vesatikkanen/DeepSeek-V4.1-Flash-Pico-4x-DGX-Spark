@@ -313,6 +313,32 @@ fn decode_dsml_to_arguments(args: &[(String, String, String)]) -> String {
     format!("{{{}}}", parts.join(", "))
 }
 
+fn decode_dsml_value_safe(value: &str, is_str: &str) -> String {
+    if is_str == "true" {
+        to_json(&Value::String(value.to_string()))
+    } else {
+        let t = value.trim();
+        if serde_json::from_str::<Value>(t).is_ok() {
+            t.to_string()
+        } else if t == "True" {
+            "true".to_string()
+        } else if t == "False" {
+            "false".to_string()
+        } else if t == "None" || t.is_empty() {
+            "null".to_string()
+        } else {
+            let repaired = t
+                .replace("\" string=\"false\">", "\": ")
+                .replace("\" string=\"true\">", "\": ");
+            if serde_json::from_str::<Value>(&repaired).is_ok() {
+                repaired
+            } else {
+                to_json(&Value::String(value.to_string()))
+            }
+        }
+    }
+}
+
 /// Hardened JSON arguments builder for live API streaming/non-streaming tool calls: guarantees valid JSON
 /// even when the model emits `string="false"` with a bare string, Python literals (`True`/`False`/`None`),
 /// or nested DSML syntax leakage (`{"k" string="false">v}`).
@@ -320,29 +346,7 @@ fn decode_dsml_to_arguments_safe(args: &[(String, String, String)]) -> String {
     let parts: Vec<String> = args
         .iter()
         .map(|(k, v, is_str)| {
-            let value = if is_str == "true" {
-                to_json(&Value::String(v.clone()))
-            } else {
-                let t = v.trim();
-                if serde_json::from_str::<Value>(t).is_ok() {
-                    t.to_string()
-                } else if t == "True" {
-                    "true".to_string()
-                } else if t == "False" {
-                    "false".to_string()
-                } else if t == "None" || t.is_empty() {
-                    "null".to_string()
-                } else {
-                    let repaired = t
-                        .replace("\" string=\"false\">", "\": ")
-                        .replace("\" string=\"true\">", "\": ");
-                    if serde_json::from_str::<Value>(&repaired).is_ok() {
-                        repaired
-                    } else {
-                        to_json(&Value::String(v.clone()))
-                    }
-                }
-            };
+            let value = decode_dsml_value_safe(v, is_str);
             format!("{}: {}", to_json(&Value::String(k.clone())), value)
         })
         .collect();
@@ -1027,6 +1031,39 @@ fn match_tool_name(s: &str) -> Option<String> {
 }
 
 /// `^ name="(.*?)" string="(true|false)">(.*?)<$` with DOTALL.
+fn match_param_head(s: &str) -> Option<(&str, &str, usize)> {
+    const NAME: &str = " name=\"";
+    const STRING: &str = "\" string=\"";
+    let rest = s.strip_prefix(NAME)?;
+    let mut from = 0;
+    while let Some(p) = rest[from..].find(STRING) {
+        let name_end = from + p;
+        let after = &rest[name_end + STRING.len()..];
+        for flag in ["true", "false"] {
+            if after.strip_prefix(flag).is_some_and(|x| x.starts_with("\">")) {
+                return Some((&rest[..name_end], flag, NAME.len() + name_end + STRING.len() + flag.len() + 2));
+            }
+        }
+        from = name_end + 1;
+    }
+    None
+}
+
+const VALUE_STOPS: [&str; 12] = [
+    "/｜DSML｜ parameter",
+    "</｜DSML｜ parameter",
+    "<\n/｜DSML｜ parameter",
+    "/｜DSML｜parameter",
+    "</｜DSML｜parameter",
+    "<\n/｜DSML｜parameter",
+    THINK_START,
+    THINK_END,
+    "<｜",
+    "</｜",
+    "<|",
+    "</|",
+];
+
 fn match_param(s: &str) -> Option<(String, String, String)> {
     let rest = s.strip_prefix(" name=\"")?;
     let mut from = 0;
@@ -1236,6 +1273,11 @@ pub enum Delta {
     Content(String),
     /// A complete tool call: (index, name, arguments JSON).
     ToolCall(usize, String, String),
+    /// A tool call whose arguments follow in pieces (StreamParser::stream_args): (index, name).
+    ToolCallStart(usize, String),
+    /// The next piece of that call's arguments JSON: (index, text). A call's pieces, in order, are
+    /// the arguments its ToolCall would have carried.
+    ToolArgs(usize, String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1266,6 +1308,37 @@ const TC_START: &str = "\n\n<｜DSML｜ calls";
 const TC_START_TAG: &str = "<｜DSML｜ calls";
 const TC_START_ALT: &str = "<｜DSML｜function_calls";
 
+/// Remove reserved model-only tokens, not arbitrary XML/code, from a complete parameter.
+fn clean_protocol(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let marks = [THINK_START, THINK_END, "<｜", "<|", "</｜", "</|"];
+        let found = marks.iter().filter_map(|m| rest.find(m).map(|p| (p, *m))).min_by_key(|x| x.0);
+        let Some((p, m)) = found else { out.push_str(rest); break };
+        out.push_str(&rest[..p]);
+        rest = &rest[p..];
+        let end = if m == THINK_START || m == THINK_END {
+            Some(m.len())
+        } else if let Some(p) = rest.find('>') {
+            if rest[..p].ends_with('｜') || rest[..p].ends_with('|') {
+                Some(p + 1)
+            } else {
+                out.push_str(&rest[..p + 1]);
+                rest = &rest[p + 1..];
+                continue;
+            }
+        } else {
+            None
+        };
+        match end {
+            Some(n) => rest = &rest[n..],
+            None => break,
+        }
+    }
+    out
+}
+
 /// Incremental version of parse_message_from_completion_text for streamed output. Feed decoded text
 /// as it arrives: reasoning and content come out as soon as they cannot be the start of a marker,
 /// each tool call once its invoke block has parsed. Tolerates 0/1/2 newlines before `<｜DSML｜ calls>`,
@@ -1285,6 +1358,12 @@ pub struct StreamParser {
     pub saw_eos: bool,
     /// Malformed protocol, quarantined: the reply is a model-output error, never assistant text.
     error: Option<&'static str>,
+    /// stream_args: a call's name goes out when it has parsed, its arguments as they arrive.
+    stream_args: bool,
+    /// stream_args: how much of the parameter being read has gone out. None before its name, then
+    /// the bytes of its value.
+    value_sent: Option<usize>,
+    call_started: bool,
 }
 
 impl StreamParser {
@@ -1310,6 +1389,9 @@ impl StreamParser {
                 name: String::new(),
                 args: Vec::new(),
                 saw_eos: false,
+                stream_args: false,
+                value_sent: None,
+                call_started: false,
                 error: None,
             },
             ToolPrefill::Invoke(name) if mode == ThinkingMode::Chat && tools => StreamParser {
@@ -1322,6 +1404,9 @@ impl StreamParser {
                 name,
                 args: Vec::new(),
                 saw_eos: false,
+                stream_args: false,
+                value_sent: None,
+                call_started: false,
                 error: None,
             },
             _ => StreamParser {
@@ -1340,6 +1425,9 @@ impl StreamParser {
                 name: String::new(),
                 args: Vec::new(),
                 saw_eos: false,
+                stream_args: false,
+                value_sent: None,
+                call_started: false,
                 error: None,
             },
         }
@@ -1347,6 +1435,75 @@ impl StreamParser {
 
     pub fn tool_calls_seen(&self) -> usize {
         self.calls
+    }
+
+    /// Stream a call's arguments as they arrive (`--stream-tool-args`): the call's name when it has
+    /// parsed, then its arguments in pieces. Off: each call in one chunk, once it is complete.
+    pub fn stream_args(mut self, on: bool) -> Self {
+        self.stream_args = on;
+        self
+    }
+
+    /// stream_args: the next piece of the arguments JSON, as `decode_dsml_to_arguments` writes it, for
+    /// the parameter being read, of which `value` has arrived (all of it if `done`).
+    fn args_piece(&self, name: &str, flag: &str, value: &str, done: bool) -> String {
+        let is_str = flag == "true";
+        let mut piece = String::new();
+        let sent = match self.value_sent {
+            Some(n) => n,
+            None => {
+                piece.push_str(if self.args.is_empty() { "{" } else { ", " });
+                piece.push_str(&crate::pyjson::dumps(&Value::String(name.to_string())));
+                piece.push_str(": ");
+                if is_str {
+                    piece.push('"');
+                }
+                0
+            }
+        };
+        if is_str {
+            crate::pyjson::write_escaped(&mut piece, &value[sent..]);
+        } else if done {
+            piece.push_str(&decode_dsml_value_safe(value, flag));
+        } else {
+            return String::new();
+        }
+        if done && is_str {
+            piece.push('"');
+        }
+        piece
+    }
+
+    fn send_args(&self, piece: String, out: &mut Vec<Delta>) {
+        if !piece.is_empty() {
+            out.push(Delta::ToolArgs(self.calls, piece));
+        }
+    }
+
+    /// stream_args: send what has arrived of the parameter being read, whose end has not: its name
+    /// once `match_param_head` has it, then its value up to what could be the start of one of
+    /// `VALUE_STOPS`. That is all a value's end can take, so what goes out is a prefix of the value
+    /// `match_param` will find, and of a parameter that will not match, nothing past where it stops.
+    fn send_arriving(&mut self, out: &mut Vec<Delta>) {
+        // Phase::Param starts at the parameter's own text, which match_param_head expects to begin
+        // with a space (the reference pattern's ` name="`).
+        let segment = format!(" {}", self.buf[self.pos..].trim_start());
+        let Some((name, flag, at)) = match_param_head(&segment) else {
+            return;
+        };
+        if flag != "true" {
+            return;
+        }
+        if self.args.iter().any(|(k, _, _)| k == name) {
+            return; // a repeated name: the call fails at this parameter's end
+        }
+        let value = &segment[at..];
+        let value = &value[..value.len() - Self::holdback(value, &VALUE_STOPS)];
+        let value = clean_protocol(value);
+        let sent = value.len();
+        let piece = self.args_piece(name, flag, &value, false);
+        self.send_args(piece, out);
+        self.value_sent = Some(sent);
     }
 
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
@@ -1471,13 +1628,32 @@ impl StreamParser {
     }
 
     fn emit_call(&mut self, out: &mut Vec<Delta>) {
-        let args = decode_dsml_to_arguments_safe(&self.args);
-        out.push(Delta::ToolCall(self.calls, std::mem::take(&mut self.name), args));
+        if clean_protocol(&self.name) != self.name {
+            self.fail("reserved token in tool name");
+            return;
+        }
+        if self.stream_args {
+            self.send_args(if self.args.is_empty() { "{}".into() } else { "}".into() }, out);
+            self.name.clear();
+        } else {
+            let args = decode_dsml_to_arguments_safe(&self.args);
+            out.push(Delta::ToolCall(self.calls, std::mem::take(&mut self.name), args));
+        }
         self.args.clear();
         self.calls += 1;
+        self.value_sent = None;
+        self.call_started = false;
     }
 
     fn advance(&mut self, out: &mut Vec<Delta>, at_end: bool) {
+        if self.stream_args && !self.name.is_empty() && !self.call_started {
+            if clean_protocol(&self.name) != self.name {
+                self.fail("reserved token in tool name");
+            } else {
+                out.push(Delta::ToolCallStart(self.calls, self.name.clone()));
+                self.call_started = true;
+            }
+        }
         loop {
             match self.phase {
                 Phase::Reasoning => {
@@ -1595,13 +1771,24 @@ impl StreamParser {
                             self.fail("malformed tool-call protocol");
                             continue;
                         };
+                        if clean_protocol(&name) != name {
+                            self.fail("reserved token in tool name");
+                            continue;
+                        }
                         self.name = name;
+                        if self.stream_args {
+                            out.push(Delta::ToolCallStart(self.calls, self.name.clone()));
+                            self.call_started = true;
+                        }
                         if s == PARAM_START {
                             self.pos = p + s.len();
                             self.scan = self.pos;
                             self.phase = Phase::Param;
                         } else {
                             self.emit_call(out);
+                            if self.error.is_some() {
+                                continue;
+                            }
                             self.consume(p + s.len());
                             self.phase = Phase::ExpectCall;
                         }
@@ -1618,12 +1805,29 @@ impl StreamParser {
                             self.fail("malformed tool-call protocol");
                             continue;
                         }
+                        let value = clean_protocol(&value);
+                        if self.stream_args {
+                            if flag == "true" {
+                                if let Some(sent) = self.value_sent {
+                                    self.value_sent = Some(sent.min(value.len()));
+                                }
+                            } else {
+                                self.value_sent = None;
+                            }
+                            self.send_args(self.args_piece(&pname, &flag, &value, true), out);
+                            self.value_sent = None;
+                        }
                         self.args.push((pname, value, flag));
                         self.pos = p + s.len();
                         self.scan = self.pos;
                         self.phase = Phase::AfterParam;
                     }
-                    None => return,
+                    None => {
+                        if self.stream_args {
+                            self.send_arriving(out);
+                        }
+                        return;
+                    }
                 },
                 Phase::AfterParam => {
                     let stops = [PARAM_START, CALL_END];
@@ -1639,6 +1843,9 @@ impl StreamParser {
                                 self.phase = Phase::Param;
                             } else {
                                 self.emit_call(out);
+                                if self.error.is_some() {
+                                    continue;
+                                }
                                 self.consume(p + s.len());
                                 self.phase = Phase::ExpectCall;
                             }
@@ -1783,6 +1990,7 @@ mod tests {
                 Delta::Reasoning(s) => r.push_str(&s),
                 Delta::Content(s) => c.push_str(&s),
                 Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                Delta::ToolCallStart(..) | Delta::ToolArgs(..) => panic!("unexpected streamed arguments"),
             }
         }
         assert_eq!(r, whole.reasoning_content);
@@ -1820,5 +2028,35 @@ mod tests {
         }
         p2.finish(&mut out2);
         assert_eq!(out2, vec![Delta::ToolCall(0, "get_stock_price".into(), "{\"ticker\": \"AAPL\"}".into())]);
+    }
+
+    #[test]
+    fn stream_parser_streams_valid_argument_json() {
+        let text = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">a\"b</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"x\" string=\"false\">True</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        let mut parser = StreamParser::new(ThinkingMode::Chat).stream_args(true);
+        let mut deltas = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        for chunk in chars.chunks(2) {
+            parser.push(&chunk.iter().collect::<String>(), &mut deltas);
+        }
+        parser.finish(&mut deltas);
+
+        let mut name = None;
+        let mut args = String::new();
+        let mut pieces = 0;
+        for delta in deltas {
+            match delta {
+                Delta::ToolCallStart(0, n) => name = Some(n),
+                Delta::ToolArgs(0, part) => {
+                    pieces += 1;
+                    args.push_str(&part);
+                }
+                other => panic!("unexpected delta: {other:?}"),
+            }
+        }
+        assert_eq!(name.as_deref(), Some("f"));
+        assert!(pieces > 1, "expected arriving argument fragments");
+        let parsed: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(parsed, json!({"q": "a\"b", "x": true}));
     }
 }
