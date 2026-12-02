@@ -48,6 +48,9 @@ pub struct ServerConfig {
     pub default_temperature: f32,
     pub default_top_p: f32,
     pub loop_guard: Option<LoopGuard>,
+    /// How many times a reasoning stall is recovered by closing the think block and continuing
+    /// (`--stall-recoveries`, 3). 0: a stall ends the request, as before.
+    pub stall_recoveries: u32,
     pub tokenize_threads: usize,
     /// Write each request, its prompt and its ids here, and at its end the output's ids (debugging and
     /// bench traces; holds conversation text).
@@ -421,6 +424,36 @@ pub struct Prepared {
     /// copy drafts: the texts of the request's `prediction` (OpenAI's predicted outputs), in order; empty
     /// for none or for a shape this server does not know
     pub prediction: Vec<String>,
+}
+
+impl Prepared {
+    /// The same request with a different prompt: a reasoning stall's continuation. The parser starts in
+    /// the content phase, since the prompt now ends with the think block's end.
+    fn continued(&self, prompt: String) -> Prepared {
+        Prepared {
+            prompt,
+            mode: ThinkingMode::Chat,
+            tools: self.tools,
+            tool_prefill: self.tool_prefill.clone(),
+            parallel_tool_calls: self.parallel_tool_calls,
+            json_mode: self.json_mode,
+            logprobs: self.logprobs,
+            top_logprobs: self.top_logprobs,
+            stream: self.stream,
+            include_usage: self.include_usage,
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            seed: self.seed,
+            stops: self.stops.clone(),
+            stop_ids: self.stop_ids.clone(),
+            ignore_eos: self.ignore_eos,
+            images: Vec::new(),
+            rows_held: None,
+            prediction: self.prediction.clone(),
+        }
+    }
 }
 
 /// The request's `prediction` as texts: `{"type": "content", "content": "text"}` or `"content": [{"type":
@@ -1172,6 +1205,8 @@ struct Gen {
     /// A stall in reasoning: short lines that only announce an action, with nothing said between
     /// them. Only for a request that offers tools, since a call is the progress a stall never makes.
     reasoning_stall: Option<ReasoningStall>,
+    /// the loop that ended it was a reasoning stall, which a continuation can recover from
+    stalled: bool,
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
@@ -1252,6 +1287,7 @@ impl Gen {
                             }
                             if stalled {
                                 eprintln!("req {}: repeated reasoning intentions after {} tokens", self.req_id, self.ids.len());
+                                self.stalled = true;
                                 self.stopped = Some(Finish::Stop);
                                 self.app.engine.cancel(self.req_id);
                             }
@@ -1347,6 +1383,22 @@ impl Gen {
 
     fn parser_was_thinking(&self) -> bool {
         self.prompt_text.ends_with(crate::encoding::THINK_START)
+    }
+
+    /// The prompt that continues this request out of its reasoning block: what it was given, the
+    /// reasoning it wrote, and the think block's end. The model then has to answer or call a tool
+    /// instead of narrating the intention to. The reasoning kept is bounded and cut at a line
+    /// boundary, so a long stall cannot grow the prompt without limit; the tail is what the stall
+    /// guard found degenerate, so the head is the part worth keeping.
+    fn continuation_prompt(&self) -> String {
+        const KEEP: usize = 8192;
+        let mut s = self.prompt_text.clone();
+        let gen = String::from_utf8_lossy(&self.gen_bytes);
+        let keep = gen.len().min(KEEP);
+        let cut = gen[..keep].rfind('\n').map_or(keep, |i| i + 1);
+        s.push_str(&gen[..cut]);
+        s.push_str(crate::encoding::THINK_END);
+        s
     }
 }
 
@@ -1465,6 +1517,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         gen_ends: Vec::new(),
         stopped: None,
         reasoning_stall: (app.cfg.loop_guard.is_some() && p.tools).then(ReasoningStall::default),
+        stalled: false,
         done: false,
         t0: Instant::now(),
         first_token: None,
@@ -1666,6 +1719,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         gen_ends: Vec::new(),
         stopped: None,
         reasoning_stall: (app.cfg.loop_guard.is_some() && p.tools).then(ReasoningStall::default),
+        stalled: false,
         done: false,
         t0: Instant::now(),
         first_token: None,
@@ -1728,44 +1782,69 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     if p.stream {
         return stream(app, p, req, Some(pass));
     }
-    let mut gen = match start(&app, &p, pass).await {
-        Ok(g) => g,
-        Err(e) => return e.response(),
-    };
-    dump(&app, &req, &p, &gen);
     let id = format!("chatcmpl-{}", app.random_hex(24));
     let created = now_secs();
     let model = app.cfg.model_name.clone();
     // non-streaming
+    let thinking = p.mode == ThinkingMode::Thinking;
     let (mut reasoning, mut content, mut calls, mut lp_all) = (String::new(), String::new(), Vec::new(), Vec::new());
-    let mut out = Vec::new();
-    let mut out_lp = Vec::new();
+    let mut p = p;
+    let mut pass = Some(pass);
+    let mut attempt = 0u32;
     let (finish, usage) = loop {
-        let end = gen.next(&mut out, &mut out_lp).await;
-        lp_all.append(&mut out_lp);
-        for d in out.drain(..) {
-            match d {
-                Delta::Reasoning(s) => reasoning.push_str(&s),
-                Delta::Content(s) => content.push_str(&s),
-                Delta::ToolCall(_, name, args) => {
-                    if p.parallel_tool_calls || calls.is_empty() {
-                        calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args));
+        let mut gen = match start(&app, &p, pass.take().expect("a pass per attempt")).await {
+            Ok(g) => g,
+            Err(e) => return e.response(),
+        };
+        dump(&app, &req, &p, &gen);
+        let mut out = Vec::new();
+        let mut out_lp = Vec::new();
+        let end = loop {
+            let end = gen.next(&mut out, &mut out_lp).await;
+            lp_all.append(&mut out_lp);
+            for d in out.drain(..) {
+                match d {
+                    Delta::Reasoning(s) => reasoning.push_str(&s),
+                    Delta::Content(s) => content.push_str(&s),
+                    Delta::ToolCall(_, name, args) => {
+                        if p.parallel_tool_calls || calls.is_empty() {
+                            calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args));
+                        }
                     }
                 }
             }
-        }
-        match end {
-            None => continue,
-            Some(Ok(x)) => break x,
-            Some(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
-        }
+            match end {
+                None => continue,
+                Some(Ok(x)) => break Some(x),
+                Some(Err(e)) => {
+                    // as in `stream`: a reasoning stall is recoverable, an image request's is not
+                    if gen.stalled && gen.img_sigs.is_empty() && attempt < app.cfg.stall_recoveries {
+                        break None;
+                    }
+                    return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e);
+                }
+            }
+        };
+        let Some(x) = end else {
+            let prompt = gen.continuation_prompt();
+            drop(gen); // its pass goes back to the gate before the continuation takes one
+            attempt += 1;
+            eprintln!("req: reasoning stall, continuing out of the think block (attempt {attempt} of {})", app.cfg.stall_recoveries);
+            p = p.continued(prompt);
+            pass = Some(match app.gate.enter(&app.engine).await {
+                Ok(pass) => pass,
+                Err(r) => return refused(r).response(),
+            });
+            continue;
+        };
+        break x;
     };
     if p.json_mode && !content.is_empty() {
         content = strip_json_fences(&content);
     }
     let mut message = json!({"role": "assistant",
         "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
-    if p.mode == ThinkingMode::Thinking {
+    if thinking {
         message["reasoning_content"] = json!(reasoning);
     }
     if !calls.is_empty() {
@@ -1801,7 +1880,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 let _ = tx.send(Event::default().data("[DONE]")).await;
             }
         };
-        let pass = match pass {
+        let mut pass = match pass {
             Some(pass) => pass,
             None => {
                 let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
@@ -1818,11 +1897,6 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 }
             }
         };
-        let mut gen = match start(&app, &p, pass).await {
-            Ok(g) => g,
-            Err(e) => return last(e).await,
-        };
-        dump(&app, &req, &p, &gen);
         let id = format!("chatcmpl-{}", app.random_hex(24));
         let created = now_secs();
         let model = app.cfg.model_name.clone();
@@ -1834,68 +1908,97 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         if send(chunk(json!({"role": "assistant", "content": ""}), Value::Null, None)).await.is_err() {
             return;
         }
-        let mut out = Vec::new();
-        let mut out_lp = Vec::new();
-        let mut jfilter = JsonFenceFilter::new(p.json_mode);
-        let mut emitted_calls = 0usize;
+        let mut p = p;
+        let mut attempt = 0u32;
         loop {
-            let end = gen.next(&mut out, &mut out_lp).await;
-            let mut step_lp = if p.logprobs && !out_lp.is_empty() {
-                Some(json!({"content": std::mem::take(&mut out_lp)}))
-            } else {
-                out_lp.clear();
-                None
+            let mut gen = match start(&app, &p, pass).await {
+                Ok(g) => g,
+                Err(e) => return last(e).await,
             };
-            for d in out.drain(..) {
-                let delta = match d {
-                    Delta::Reasoning(s) => json!({"reasoning_content": s}),
-                    Delta::Content(s) => {
-                        let clean = jfilter.push(&s);
-                        if clean.is_empty() {
-                            continue;
-                        }
-                        json!({"content": clean})
-                    }
-                    Delta::ToolCall(i, name, args) => {
-                        if !p.parallel_tool_calls && emitted_calls >= 1 {
-                            continue;
-                        }
-                        emitted_calls += 1;
-                        json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
-                    }
+            dump(&app, &req, &p, &gen);
+            let mut out = Vec::new();
+            let mut out_lp = Vec::new();
+            let mut jfilter = JsonFenceFilter::new(p.json_mode);
+            let mut emitted_calls = 0usize;
+            let mut stalled = false;
+            loop {
+                let end = gen.next(&mut out, &mut out_lp).await;
+                let mut step_lp = if p.logprobs && !out_lp.is_empty() {
+                    Some(json!({"content": std::mem::take(&mut out_lp)}))
+                } else {
+                    out_lp.clear();
+                    None
                 };
-                let lp = step_lp.take().unwrap_or(Value::Null);
-                if send(chunk(delta, lp, None)).await.is_err() {
-                    return; // client gone; dropping gen cancels the request
-                }
-            }
-            if let Some(lp) = step_lp.take() {
-                if send(chunk(json!({}), lp, None)).await.is_err() {
-                    return;
-                }
-            }
-            match end {
-                None => continue,
-                Some(Ok((finish, usage))) => {
-                    let tail = jfilter.finish();
-                    if !tail.is_empty() {
-                        if send(chunk(json!({"content": tail}), Value::Null, None)).await.is_err() {
-                            return;
+                for d in out.drain(..) {
+                    let delta = match d {
+                        Delta::Reasoning(s) => json!({"reasoning_content": s}),
+                        Delta::Content(s) => {
+                            let clean = jfilter.push(&s);
+                            if clean.is_empty() {
+                                continue;
+                            }
+                            json!({"content": clean})
                         }
+                        Delta::ToolCall(i, name, args) => {
+                            if !p.parallel_tool_calls && emitted_calls >= 1 {
+                                continue;
+                            }
+                            emitted_calls += 1;
+                            json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
+                        }
+                    };
+                    let lp = step_lp.take().unwrap_or(Value::Null);
+                    if send(chunk(delta, lp, None)).await.is_err() {
+                        return; // client gone; dropping gen cancels the request
                     }
-                    let _ = send(chunk(json!({}), Value::Null, Some(finish.as_str()))).await;
-                    if p.include_usage {
-                        let _ = send(json!({"id": id, "object": "chat.completion.chunk", "created": created,
-                                            "model": model, "choices": [], "usage": usage.json()}))
-                        .await;
-                    }
-                    break;
                 }
-                Some(Err(e)) => {
-                    let _ = send(json!({"error": {"message": e, "type": "server_error", "param": null, "code": 500}})).await;
-                    break;
+                if let Some(lp) = step_lp.take() {
+                    if send(chunk(json!({}), lp, None)).await.is_err() {
+                        return;
+                    }
+                }
+                match end {
+                    None => continue,
+                    Some(Ok((finish, usage))) => {
+                        let tail = jfilter.finish();
+                        if !tail.is_empty() {
+                            if send(chunk(json!({"content": tail}), Value::Null, None)).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = send(chunk(json!({}), Value::Null, Some(finish.as_str()))).await;
+                        if p.include_usage {
+                            let _ = send(json!({"id": id, "object": "chat.completion.chunk", "created": created,
+                                                "model": model, "choices": [], "usage": usage.json()}))
+                            .await;
+                        }
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        // A reasoning stall is recoverable: close the think block and let the model
+                        // answer or call a tool, instead of ending the request for the client to retry.
+                        // An image request is not: its continuation would carry placeholders without rows.
+                        if gen.stalled && gen.img_sigs.is_empty() && attempt < app.cfg.stall_recoveries {
+                            stalled = true;
+                            break;
+                        }
+                        let _ = send(json!({"error": {"message": e, "type": "server_error", "param": null, "code": 500}})).await;
+                        break;
+                    }
                 }
             }
+            if !stalled {
+                break;
+            }
+            let prompt = gen.continuation_prompt();
+            drop(gen); // its pass goes back to the gate before the continuation takes one
+            attempt += 1;
+            eprintln!("req: reasoning stall, continuing out of the think block (attempt {attempt} of {})", app.cfg.stall_recoveries);
+            p = p.continued(prompt);
+            pass = match app.gate.enter(&app.engine).await {
+                Ok(pass) => pass,
+                Err(r) => return last(refused(r)).await,
+            };
         }
         let _ = tx.send(Event::default().data("[DONE]")).await;
     });
@@ -1921,6 +2024,7 @@ pub(crate) mod tests {
             default_temperature: 1.0,
             default_top_p: 0.95,
             loop_guard: None,
+            stall_recoveries: 3,
             tokenize_threads: 1,
             dump_dir: None,
             hold: Duration::from_secs(600),
