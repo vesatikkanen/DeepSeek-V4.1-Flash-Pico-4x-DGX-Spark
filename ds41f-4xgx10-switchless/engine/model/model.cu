@@ -163,7 +163,9 @@ int wide_mt() {
 // its norm, and the fused order costs it about 2 % (64 CTAs of 256 threads instead of 640).
 int norm_nt(const dsk::GemvCfg& c, int R) {
   static const bool on = getenv("DSGB10_NORM_EXACT") && atoi(getenv("DSGB10_NORM_EXACT"));
-  if (exact_solo() && !g_xbody) return 0;  // copy drafts: the solo bodies only
+  // copy drafts: a plain wide step keeps D / 8 (the solo bodies only); a 9..16-row step of several entries still takes
+  // the fused order, or its rows differ from those of the same sessions alone (issue #18)
+  if (exact_solo() && !g_xbody && R > kDecodeRows) return 0;
   return on && (R <= kDecodeRows || wide_exact()) ? 32 * c.wn * c.wk : 0;
 }
 // exact: DSGB10_R16_EXACT=bits runs parts of a 9..16-row step through the kernels of a step of at most 8 rows, in two
@@ -803,7 +805,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(yq, ys, R, seg, 2, kDim, st);
   } else if (R > dsk::kLowRows && unfused16()) {  // night: 9..16 rows: norm once, then the plain r16 GEMV (same bits)
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, dsk::norm_threads(c8k));  // the fused call's sums
     dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kDim, c8k, st);  // c8k: the fused call's split-K, same bits
   } else {
     dsk::gemv_fp8_norm(yraw, w.attn_norm, kNormEps, R, seg, 2, kDim, c8k, st, y);
@@ -895,7 +897,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
     if (idx_src(L)) dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
   } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, dsk::norm_threads(c8k));  // o: scratch for the bf16 copy
     dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
   } else {
     dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
@@ -1117,7 +1119,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::gemv_fp8w_f32_norm(yraw, w.ffn_norm, kNormEps, R, w.gate_8, w.gate_8s, kExperts, kDim, gl, cgate, st, yq, ys);
     }
   } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
-    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
+    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, dsk::norm_threads(cgate));  // the fused call's sums
     dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
   } else {
     dsk::gemv_bf16_norm(yraw, w.ffn_norm, kNormEps, R, w.gate, kExperts, kDim, gl, nullptr, cgate, st, yq, ys);

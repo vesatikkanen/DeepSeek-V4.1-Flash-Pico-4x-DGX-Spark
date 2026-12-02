@@ -11,6 +11,7 @@
 
 #include "comm/ring.h"
 #include "model/model.h"
+#include "server/durable_cmd.h"
 
 namespace srv {
 
@@ -39,7 +40,10 @@ enum : int32_t {
   kStDropSnap,     // state_drop_snap(h, a)
   kStSnap,         // state_snap(h, a)
   kStSpill,        // state_spill(h)
-  kStUnspill,      // state_unspill(h)
+  kStUnspill,      // state_unspill(h, a, b): replay limit and preferred snapshot (-1 when absent)
+  kStUnspillWindowFirst,  // as kStUnspill, with the preferred window ahead of the end snapshot
+  kStMarkRamOnly,  // state_mark_ram_only(h)
+  kStMarkOrdinaryDurable,  // explicitly completed ordinary request; never secure
   kStKeep,         // state_keep(gen): a planned stop's kept sessions (gen = a | b << 32)
 };
 struct StateOp {
@@ -69,6 +73,9 @@ enum : int32_t {
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
   kCmdBatchPrefill = 22,  // Wave 7B-1: packed multi-session prefill (Model::prefill_batch)
+  kCmdDurableSave = 23, kCmdDurableLoad = 24, kCmdDurableDrop = 25, kCmdDurablePrune = 26,
+  kCmdTextCheckpoint = 27,  // verify a resident restart on all ranks
+  kCmdStageTextCheckpoint = 28,  // read one spilled snapshot into a fresh handle
 };
 enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
 struct Cmd {
@@ -117,6 +124,8 @@ struct Cmd {
   // being the prompt's; hist_hash: copy_hist_hash of the pos0 tokens below them (a rank that holds others dies)
   int32_t delta = 0;
   uint64_t hist_hash = 0;
+  uint64_t durable_generation = 0;
+  int32_t durable_encoder_only = 0;
 };
 
 // copy drafts: slot s's prediction (the client's `prediction` text as token ids; n = 0: none), kept until the next
@@ -129,6 +138,15 @@ void apply_ops(model::Model& m, const Cmd& c);
 // rank 0's payload of nbytes, to every rank (in pieces of 64 KiB, the bootstrap sockets' limit)
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank);
 model::Ctl to_ctl(const Cmd& c);
+// Caller supplies a fresh globally unused handle for load. A false vote never
+// publishes a partial generation or frees any preexisting handle.
+bool run_durable(model::Model& m, comm::Ring& ring, const Cmd& c);
+inline bool durable_state(model::Model& m, comm::Ring& ring, int32_t op, int h,
+                          uint64_t generation, int snap = 0, bool encoder_only = false) {
+  Cmd c{}; c.op = op; c.handle = h; c.durable_generation = generation;
+  c.pos0 = snap; c.durable_encoder_only = encoder_only;
+  bcast(ring, c); apply_ops(m, c); return run_durable(m, ring, c);
+}
 
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.
@@ -269,5 +287,53 @@ extern std::vector<double> g_t_wait, g_t_late, g_t_launch;
 
 // Ranks 1-3: run rank 0's commands until kCmdStop.
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank);
+
+// Startup only, after rank0 has verified its committed head catalog.
+inline bool run_durable_prune(model::Model& m, comm::Ring& ring, const Cmd& c,
+                              int rank, const std::vector<uint64_t>& committed = {}) {
+  if (!durable::vote(ring, c.n >= 0 && c.n <= 128 && (rank != 0 || committed.size() == size_t(c.n)))) return false;
+  std::vector<uint64_t> ids = rank == 0 ? committed : std::vector<uint64_t>(c.n);
+  bcast_payload(ring, ids.data(), ids.size() * sizeof(uint64_t), rank);
+  return durable::prune(m, ring, ids);
+}
+inline bool durable_prune(model::Model& m, comm::Ring& ring, const std::vector<uint64_t>& committed) {
+  if (committed.size() > 128) return false;
+  Cmd c{}; c.op = kCmdDurablePrune; c.n = int32_t(committed.size());
+  bcast(ring, c); apply_ops(m, c); return run_durable_prune(m, ring, c, 0, committed);
+}
+// For the text checkpoint probe, pos0 is the restart, n indicates saved pages
+// are required, and next/rows name the exact window/end positions (-1: absent).
+inline bool local_text_checkpoint_ready(const model::Model::StateInfo& info, const Cmd& c) {
+  if (info.on_disk || (c.n && info.saved < c.pos0)) return false;
+  if (c.next >= 0) return std::binary_search(info.snaps.begin(), info.snaps.end(), c.next);
+  return c.rows >= 0 && info.end_pos == c.rows;
+}
+template<class Ring>
+bool text_checkpoint_vote(Ring& ring, bool ready) {
+  const int32_t mine = ready ? 1 : 0;
+  int32_t all[4] = {};
+  ring.allgather_host(&mine, all, sizeof mine);
+  return std::all_of(all, all + 4, [](int32_t rank) { return rank == 1; });
+}
+inline bool text_checkpoint_ready(model::Model& m, comm::Ring& ring, const Cmd& c) {
+  return text_checkpoint_vote(ring, local_text_checkpoint_ready(m.state_info(c.handle), c));
+}
+// All ranks either retain their private copy or free it before returning to the RAM plan.
+template<class Model, class Ring>
+bool stage_text_checkpoint(Model& m, Ring& ring, const Cmd& c) {
+  const auto handles = m.state_sessions();
+  const auto src = m.state_info(c.handle);
+  const int pos = c.pos0 & ~1;
+  const bool ready = c.handle > 0 && c.next > 0 && c.next != c.handle && pos > 0 &&
+      std::find(handles.begin(), handles.end(), c.next) == handles.end() &&
+      src.on_disk && src.saved >= pos && std::binary_search(src.snaps.begin(), src.snaps.end(), c.pos0);
+  if (!text_checkpoint_vote(ring, ready)) return false;
+  const bool staged = m.state_stage_spilled_snapshot(c.handle, c.next, c.pos0);
+  const auto result = m.state_info(c.next);
+  const bool accepted = text_checkpoint_vote(ring, staged && !result.on_disk && result.saved >= pos &&
+      std::binary_search(result.snaps.begin(), result.snaps.end(), c.pos0));
+  if (!accepted && staged) m.state_free(c.next);
+  return accepted;
+}
 
 }  // namespace srv

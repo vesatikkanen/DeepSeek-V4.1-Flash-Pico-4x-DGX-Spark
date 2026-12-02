@@ -41,6 +41,10 @@ struct GemvCfg {
   int ring = -1, ctas = 0;
 };
 
+// rmsnorm_scale: thread j's chunks j, j + blockDim, .., then the warps' sums in warp order), so rmsnorm()
+// gives a normed call's bits only when given this count.
+inline int norm_threads(const GemvCfg& cfg) { return 32 * cfg.wn * cfg.wk; }
+
 // EXPERIMENT: DSK_CARVEOUT=<percent> gives every launch a shared-memory carveout preference (off by
 // default). At 100 the SMs keep one L1 / shared split across the step, so the next kernel's CTAs can
 // start beside the previous one's (PDL) without the SM draining to change it: bench_chain at one row
