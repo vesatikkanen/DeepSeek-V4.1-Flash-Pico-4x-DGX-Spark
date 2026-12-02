@@ -308,7 +308,7 @@ drops the requests in flight. One serving with *other* settings is restarted, so
 
 ### Calling it
 
-The front-end authenticates every request against `$WORK/api-key`, which `--phase serve` writes once
+The front-end authenticates every request against `$API_KEY_FILE`, which `--phase serve` writes once
 (`openssl rand -hex 24`) and `service.sh` passes to `dsfront` as `--api-key-file`. `key` prints it as the
 header to send:
 
@@ -322,6 +322,34 @@ curl -H "$KEY" -H 'Content-Type: application/json' http://192.168.2.101:8888/v1/
 `model` is required and must equal `MODEL_NAME` (`DeepSeek-V4.1-Flash-1017`): the front-end answers
 `400 model must be a non-empty string` without it and `404 model_not_found` with another name. A wrong
 key is `401 invalid API key`.
+
+### One API key for both recipes
+
+This recipe and `pico-dgx-ds4` each default to `$WORK/api-key`, and `$WORK` differs between them
+(`ds41deploy` here), so each generated its own key and a client had to swap keys when the serving model
+changed. Point both at one file instead:
+
+```bash
+# on rank 0, once: a key both recipes will use
+export API_KEY_FILE=$HOME/dsgb10/api-key
+./tools/deploy-switchless/deploy-switchless.sh key new
+
+# then start whichever recipe you want to serve, with the same setting
+API_KEY_FILE=$HOME/dsgb10/api-key ./tools/deploy-switchless/deploy-switchless.sh --phase serve
+```
+
+`API_KEY_FILE` is read from the environment, so put it in your shell profile (or in the `service.sh`
+invocation) to make it stick. The file is created if it is missing, so the first recipe to run writes it
+and the other reuses it.
+
+To adopt a key you already have rather than generate one:
+
+```bash
+./tools/deploy-switchless/deploy-switchless.sh key set 7d915c7f691efd1d4a59589f118c6b40057b27bde58dfdd8
+```
+
+The front-end reads the file once at startup, so a change takes effect on the next `--phase serve` (or
+`restart`). `key` prints the current one as an `Authorization` header.
 
 ### When a request fails while the engine restarts
 
@@ -354,6 +382,7 @@ Every setting is an environment variable, and the ones with a flag have one.
 | `REPO_URL` (`--repo`) | this repo | the clone's origin |
 | `WORK` | see above | where everything this script creates goes |
 | `SPILL_BASE` | `$HOME` | the base of the session store's disk tier (`$SPILL_BASE/dsgb10/spill`). The engine refuses a directory inside a git tree, and `$WORK` is inside the clone, so this defaults outside it. `SPILL_BASE=` (empty) keeps the spill under `$WORK` and runs without a disk tier |
+| `API_KEY_FILE` | `$WORK/api-key` | the file the front-end authenticates against. Set it to one path for both this recipe and `pico-dgx-ds4` to share a key (see "One API key for both recipes") |
 | `CKPT` | `$WORK/DeepSeek-V4.1-Flash-1017` | the checkpoint's directory |
 | `CKPT_REV` | the repo's default | the checkpoint's revision |
 | `FLEET` | `$WORK/fleet.conf` | the fleet file the recipe's scripts read |
