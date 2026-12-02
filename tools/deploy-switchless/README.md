@@ -170,9 +170,13 @@ Everything it creates lives in one directory, `$WORK`, and nothing outside it is
 In the first case `$WORK` carries a `.gitignore` (`*`), so `git status` stays clean and a pull never
 touches the checkpoint, the weights or the logs. `REPO=` and `WORK=` override both.
 
-`$WORK` holds the clone, the fleet file, the checkpoint, the weight files, the Engram shards, the
-spill, the API key and the logs. The fleet file's paths are written as `~/...` when `$WORK` is under
-the home directory, so every box uses its own home.
+`$WORK` holds the clone, the fleet file, the checkpoint, the weight files, the Engram shards, the API key
+and the logs. The fleet file's paths are written as `~/...` when `$WORK` is under the home directory, so
+every box uses its own home.
+
+The session store's disk tier is the exception: the engine refuses a spill directory inside a git tree,
+and `$WORK` is inside the clone, so the spill goes to `$SPILL_BASE/dsgb10/spill` (`$HOME` by default)
+instead. `SPILL_BASE=` keeps it under `$WORK` and runs without a disk tier.
 
 ## What it deploys
 
@@ -247,6 +251,7 @@ Every setting is an environment variable, and the ones with a flag have one.
 | `PR` (`--pr`) | | a pull request's head to deploy instead |
 | `REPO_URL` (`--repo`) | this repo | the clone's origin |
 | `WORK` | see above | where everything this script creates goes |
+| `SPILL_BASE` | `$HOME` | the base of the session store's disk tier (`$SPILL_BASE/dsgb10/spill`). The engine refuses a directory inside a git tree, and `$WORK` is inside the clone, so this defaults outside it. `SPILL_BASE=` (empty) keeps the spill under `$WORK` and runs without a disk tier |
 | `CKPT` | `$WORK/DeepSeek-V4.1-Flash-1017` | the checkpoint's directory |
 | `CKPT_REV` | the repo's default | the checkpoint's revision |
 | `FLEET` | `$WORK/fleet.conf` | the fleet file the recipe's scripts read |
