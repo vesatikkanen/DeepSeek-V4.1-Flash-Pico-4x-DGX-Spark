@@ -525,6 +525,8 @@ phase_fleet() {
   else
     step "the fleet file is written; the clone phase validates it"
   fi
+  # The engine reads RANK<r>_WEIGHTS from this file, so a fresh one has to name the variant's files.
+  fleet_set_weights_variant
 }
 
 # The fleet file's addresses against the boxes: a ring that is not the template's, or a file whose
@@ -899,17 +901,69 @@ ckpt_for_convert() {
   if [ "$MODEL_VARIANT" = abliterated ]; then printf '%s\n' "$ABLIT_VIEW"; else printf '%s\n' "$CKPT"; fi
 }
 
-# The weights' directory for a variant: the fleet file's, with the variant in the file name, so that
-# switching variants never overwrites the other one's 72 GiB files. RANK<r>_WEIGHTS is
-# .../weights/rank<r>.dsw, so this gives .../weights/rank<r>-abliterated.dsw.
-variant_weights() {  # rank
-  local p
-  p=$(fleet_rank "$(fleet_get "RANK$1_WEIGHTS")" "$1")
+# The weights' path for a variant, from a fleet value: the variant in the file name, so that switching
+# never overwrites the other one's 72 GiB files. .../weights/rank<r>.dsw becomes
+# .../weights/rank<r>-abliterated.dsw. Any variant suffix already there is replaced, so this is
+# idempotent and switching back to official removes it.
+variant_path() {  # fleet-value
+  local p=$1
+  # Drop a variant suffix this script added before, keeping the .dsw, so the function is idempotent.
+  case $p in
+    *-abliterated.dsw) p=${p%-abliterated.dsw}.dsw ;;
+    *-official.dsw) p=${p%-official.dsw}.dsw ;;
+  esac
   if [ "$MODEL_VARIANT" = official ]; then printf '%s\n' "$p"; return 0; fi
   case $p in
     *.dsw) printf '%s\n' "${p%.dsw}-$MODEL_VARIANT.dsw" ;;
     *) printf '%s\n' "$p.$MODEL_VARIANT" ;;
   esac
+}
+
+# The weights' path for a rank, as the engine will read it (the fleet file's value, {rank} substituted).
+variant_weights() {  # rank
+  variant_path "$(fleet_rank "$(fleet_get "RANK$1_WEIGHTS")" "$1")"
+}
+
+# The engine reads RANK<r>_WEIGHTS from the fleet file (main.cpp's path()), not from this script, so the
+# variant has to be written there or the engine would load the other variant's file. Only those four
+# lines are rewritten: everything else in the file, including a hand-edited ring, is left alone.
+fleet_set_weights_variant() {
+  local key cur want tmp line changed=0
+  # Before the fleet phase there is no file yet; phase_fleet calls this again once it has written one.
+  [ -r "$FLEET" ] || return 0
+  # fleet_get comes from the recipe's fleet.sh, which load_fleet sources. A variant switch can run
+  # before any phase has loaded it, so source and load it here rather than depend on the caller.
+  if ! declare -F fleet_get > /dev/null; then
+    [ -r "$SRC/engine/server/fleet.sh" ] || return 0
+    # shellcheck source=/dev/null
+    . "$SRC/engine/server/fleet.sh"
+  fi
+  fleet_load "$FLEET" || return 0
+  tmp=$FLEET.tmp.$$
+  : > "$tmp"
+  # Rewrite only the four RANK<r>_WEIGHTS lines, in pure bash: a path has characters sed would read as
+  # a pattern, and everything else in the file (a hand-edited ring) must survive untouched.
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+      RANK[0-3]_WEIGHTS=*)
+        key=${line%%=*}
+        cur=${line#*=}
+        want=$(variant_path "$cur")
+        if [ "$want" != "$cur" ]; then
+          line=$key=$want
+          changed=1
+        fi
+        ;;
+    esac
+    printf '%s\n' "$line" >> "$tmp"
+  done < "$FLEET"
+  if [ "$changed" = 0 ]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  mv -f "$tmp" "$FLEET"
+  step "fleet file: RANK<r>_WEIGHTS now names the $MODEL_VARIANT weights"
+  load_fleet
 }
 
 # The abliterated view: symlinks to every official file but the index, the overlay beside them, and an
@@ -980,18 +1034,76 @@ weights_variant() {
   printf '\n'
 }
 
+# `variant`: what is on disk, what the fleet file says, and what the running engine actually loaded.
+# The last one is the only proof: the engine prints the file it opened as its first log line, so a
+# settings file or a marker cannot lie about it.
+cmd_variant() {
+  local was d log loaded running
+  was=$(weights_variant)
+  printf 'this run:   %s\n' "$MODEL_VARIANT"
+  printf 'on disk:    %s\n' "${was:-unknown (no weights cut by this script yet)}"
+  if [ "$MODEL_VARIANT" = abliterated ]; then
+    printf 'overlay:    %s/%s\n' "$ABLIT_DL" "$ABLIT_FILE"
+    printf 'view:       %s\n' "$ABLIT_VIEW"
+  fi
+  if [ -r "$FLEET" ] && [ -r "$SRC/engine/server/fleet.sh" ]; then
+    load_fleet
+    printf 'fleet file: %s\n' "$(fleet_rank "$(fleet_get RANK0_WEIGHTS)" 0)"
+    printf 'weights:    %s\n' "$(variant_weights 0)"
+    d=$(local_path "$FLEET_SERVICE_DIR")/logs
+    log=$d/rank.0.log
+    if [ -f "$log" ]; then
+      loaded=$(grep -o 'weights [^;]*' "$log" | tail -1 | sed 's/^weights //')
+      if [ -n "$loaded" ]; then
+        printf 'running:    %s\n' "$loaded"
+        case $loaded in
+          *-abliterated.dsw) running=abliterated ;;
+          *-official.dsw) running=official ;;
+          *) running=official ;;
+        esac
+        if [ "$running" = "$MODEL_VARIANT" ]; then
+          printf '            (the running engine has the %s weights)\n' "$running"
+        else
+          printf '            (the running engine has the %s weights: restart to apply %s)\n' \
+            "$running" "$MODEL_VARIANT"
+        fi
+        # The engine's run id hashes this file's path, size and mtime, so these are what a switch
+        # changes; a switch that did not re-cut would leave them alone.
+        local f
+        f=$(local_path "$loaded")
+        if [ -f "$f" ]; then
+          printf 'file:       %s GiB, %s\n' \
+            "$(awk -v b="$(stat -c %s "$f")" 'BEGIN { printf "%.2f", b / 1073741824 }')" \
+            "$(stat -c %y "$f" | cut -d. -f1)"
+        else
+          printf 'file:       MISSING on this box: %s\n' "$f"
+        fi
+      fi
+    else
+      printf 'running:    (no %s: the service has not started since this log was rotated)\n' "$log"
+    fi
+  fi
+  if [ -n "$was" ] && [ "$was" != "$MODEL_VARIANT" ]; then
+    printf '\nswitch: ./deploy-switchless.sh --%s --phase weights --phase serve\n' "$MODEL_VARIANT"
+  fi
+}
+
 # Switching variants re-cuts the weights: the two are different bytes, and the phase's "already there"
 # check would otherwise keep the old ones. Called before the phase loop.
 variant_switch() {
   local was
   was=$(weights_variant)
-  [ "$was" = "$MODEL_VARIANT" ] && return 0
-  if [ -n "$was" ]; then
-    log "the model's variant changes: $was -> $MODEL_VARIANT (the weights are re-cut)"
-    rm -f "$STATE"/variant.* "$STATE/weights.done"
+  if [ "$was" != "$MODEL_VARIANT" ]; then
+    if [ -n "$was" ]; then
+      log "the model's variant changes: $was -> $MODEL_VARIANT (the weights are re-cut)"
+      rm -f "$STATE"/variant.* "$STATE/weights.done"
+    fi
+    mkdir -p "$STATE"
+    : > "$(variant_marker)"
   fi
-  mkdir -p "$STATE"
-  : > "$(variant_marker)"
+  # The engine reads RANK<r>_WEIGHTS from the fleet file, so it has to name this variant's files even
+  # when the marker already agrees (a hand-edited fleet file, or a first run after an upgrade).
+  fleet_set_weights_variant
 }
 
 phase_checkpoint() {
@@ -1823,25 +1935,7 @@ main() {
         printf 'Authorization: Bearer %s\n' "$(cat "$k")"
         exit 0
         ;;
-      variant)
-        # What is on disk, and what this run would serve. Changing it is --abliterated / --official.
-        local was
-        was=$(weights_variant)
-        printf 'this run:   %s\n' "$MODEL_VARIANT"
-        printf 'on disk:    %s\n' "${was:-unknown (no weights cut by this script yet)}"
-        if [ "$MODEL_VARIANT" = abliterated ]; then
-          printf 'overlay:    %s/%s\n' "$ABLIT_DL" "$ABLIT_FILE"
-          printf 'view:       %s\n' "$ABLIT_VIEW"
-        fi
-        if [ -r "$FLEET" ] && [ -r "$SRC/engine/server/fleet.sh" ]; then
-          load_fleet
-          printf 'weights:    %s\n' "$(variant_weights 0)"
-        fi
-        if [ -n "$was" ] && [ "$was" != "$MODEL_VARIANT" ]; then
-          printf '\nswitch: ./deploy-switchless.sh --%s --phase weights --phase serve\n' "$MODEL_VARIANT"
-        fi
-        exit 0
-        ;;
+      variant) cmd_variant; exit 0 ;;
       *) service_cmd "$CMD"; exit 0 ;;
     esac
   fi
