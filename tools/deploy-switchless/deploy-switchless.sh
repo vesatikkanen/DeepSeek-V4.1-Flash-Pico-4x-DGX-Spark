@@ -1486,6 +1486,11 @@ serve_settings() {
   [ "$TUNED" = 1 ] && fargs+=" --prediction --max-image-rows-in-flight 40000"
   # The encoder's address: this script runs the encoder itself (vision_start), so it names it here.
   [ "$VISION" = 1 ] && fargs+=" --vision-addr 127.0.0.1:$VISION_PORT"
+  # The session table's limits (docs/engine.md): 32M ids is about 2 GiB at full, and holds ~320
+  # conversations of 100k tokens. The engine's own ceiling is its session store (--session-gib, 12 GiB
+  # by default, ~180 sessions of 64 MiB), and dsfront trims to what the engine reports, so this is the
+  # ceiling only when the engine's is raised to match.
+  fargs+=" --table-sessions 512 --table-tokens 33554432"
   # FIXES: the switchable fixes, all on or all off. The image prefix cache is opt-in on both sides:
   # the engine reads the variable (every rank, through --setenv), dsfront its own flag.
   if [ "$FIXES" = 1 ]; then
