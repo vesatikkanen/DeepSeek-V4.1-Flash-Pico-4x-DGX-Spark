@@ -28,9 +28,8 @@ fn usage() -> ! {
       --top-k K                  sampling default for top_k: 20 (0 = the nucleus alone, which is not
                                 the family's sampler; the model card's is T 1.0, top_p 1.0, top_k 20)
       --no-loop-guard           do not stop repetition loops
-      --stall-recoveries N      how many times a stall in reasoning is recovered by closing the think
-                                block and continuing, instead of ending the request: 3 (0 restores the
-                                old behaviour)
+      --stall-recoveries N      how many times a reasoning stall or repetition loop inside <think>
+                                is recovered by closing the block and continuing: 3 (0 disables recovery)
       --stream-tool-args        stream tool-call names and argument JSON as they arrive (default off)
       --image-prefix-cache      ask the engine to reuse cached image prefixes (the engine needs
                                 DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1 too; default off)

@@ -1328,6 +1328,11 @@ struct Gen {
     first_token: Option<Instant>,
 }
 
+fn loop_is_in_thinking(prompt_text: &str, think_end_id: Option<u32>, ids: &[u32], keep: usize) -> bool {
+    prompt_text.ends_with(crate::encoding::THINK_START)
+        && think_end_id.is_some_and(|id| !ids[..keep.min(ids.len())].contains(&id))
+}
+
 impl Gen {
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
@@ -1418,6 +1423,12 @@ impl Gen {
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
+                                self.stalled = loop_is_in_thinking(
+                                    &self.prompt_text,
+                                    self.app.think_end_id,
+                                    out_ids,
+                                    keep,
+                                );
                                 // The loop is cut from the session too, not only from the client's
                                 // answer: the session is what the next turn sends back as context, so
                                 // a repetition left in it is one the model reads and repeats again.
@@ -1433,6 +1444,12 @@ impl Gen {
                 }
                 EngineEvent::Done(d) => {
                     self.done = true;
+                    if self.stalled {
+                        self.app.text_terminal(self.session_id, self.base_session_id, true);
+                        // The caller closes the think block and continues from it. Cancellation
+                        // produces Done(Cancelled), so return an error to enter that recovery path.
+                        return Some(Err("the model stalled in its reasoning before finishing".into()));
+                    }
                     if d.reason == DoneReason::Error {
                         self.app.text_terminal(self.session_id, self.base_session_id, true);
                         return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
@@ -2470,6 +2487,16 @@ pub(crate) mod tests {
         // keep 0 is the whole output dropped, not a panic on ends[-1]
         let keep = 0usize;
         assert_eq!(if keep == 0 { 0 } else { ends[keep - 1] }, 0);
+    }
+
+    #[test]
+    fn repetition_loop_recovers_only_inside_thinking() {
+        let prompt = format!("prompt{}", crate::encoding::THINK_START);
+        assert!(loop_is_in_thinking(&prompt, Some(99), &[1, 2, 3], 3));
+        assert!(loop_is_in_thinking(&prompt, Some(99), &[1, 99, 3], 1));
+        assert!(!loop_is_in_thinking(&prompt, Some(99), &[1, 99, 3], 2));
+        assert!(!loop_is_in_thinking("ordinary prompt", Some(99), &[1, 2, 3], 3));
+        assert!(!loop_is_in_thinking(&prompt, None, &[1, 2, 3], 3));
     }
 
     #[test]
