@@ -194,7 +194,8 @@ FIXES=${FIXES:-1}
 # decodes. It is a throughput trade: a long prefill no longer silences the sessions it paused, but the
 # prefill itself takes that much longer, and the extra decode steps compete with the prefill's own Engram
 # lookups. Off by default: on a ring that is short of memory the interleaved decode made prompt
-# processing look like a hang.
+# processing look like a hang. Measured on qspark01-04 on 2026-12-03: 50 froze the whole ring, worse than
+# the decode blocking it was meant to fix, so 0 is what this ring runs.
 INTERLEAVE_PCT=${INTERLEAVE_PCT:-0}
 # The engine's session store and the memory it leaves alone. --session-gib is the ceiling; every rank
 # reserves the smallest offer of (free device memory less SESSION_MARGIN_GIB, available host memory less
