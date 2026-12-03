@@ -1445,7 +1445,11 @@ impl Gen {
                 EngineEvent::Done(d) => {
                     self.done = true;
                     if self.stalled {
-                        self.app.text_terminal(self.session_id, self.base_session_id, true);
+                        // A stall is a content problem, not a session-state one: the engine's state is
+                        // sound, so record what the session produced (cut at the loop) and keep it. The
+                        // terminal callback already ran with failed=false, so the engine keeps its copy
+                        // and the next turn reuses it instead of starting cold.
+                        self.finish_session();
                         // The caller closes the think block and continues from it. Cancellation
                         // produces Done(Cancelled), so return an error to enter that recovery path.
                         return Some(Err("the model stalled in its reasoning before finishing".into()));
@@ -1587,16 +1591,7 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    if self.loop_mode {
-                        self.app.sessions.lock().unwrap().abandon(self.session_id);
-                        self.app.engine.release(self.session_id);
-                    } else if self.img_sigs.is_empty() {
-                        let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids[..self.kept], &self.app.tok);
-                        self.app.release_sessions(released);
-                    } else {
-                        let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids[..self.kept]);
-                        self.app.release_sessions(released);
-                    }
+                    self.finish_session();
                     let usage = Usage {
                         prompt: self.prompt_ids.len(),
                         cached: self.cached_phase1.unwrap_or(d.cached_tokens),
@@ -1646,6 +1641,18 @@ impl Gen {
         self.gen_bytes.truncate(bytes);
         self.gen_ends.truncate(keep);
     }
+    /// Record what the session holds now: the prompt and the generated ids up to `kept`. A request
+    /// that ends early (a stall, a loop, a client that went away) leaves the engine's state sound, so
+    /// the session keeps what it processed and the next turn reuses it instead of starting cold.
+    fn finish_session(&self) {
+        if self.img_sigs.is_empty() {
+            let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids[..self.kept], &self.app.tok);
+            self.app.release_sessions(released);
+        } else {
+            let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids[..self.kept]);
+            self.app.release_sessions(released);
+        }
+    }
     /// Pass on the text still held by the decoder and the stop matcher.
     fn flush(&mut self, out: &mut Vec<Delta>) {
         let mut rest = String::new();
@@ -1685,16 +1692,7 @@ impl Drop for Gen {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
-            if self.loop_mode {
-                self.app.sessions.lock().unwrap().abandon(self.session_id);
-                self.app.engine.release(self.session_id);
-            } else if self.img_sigs.is_empty() {
-                let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids[..self.kept], &self.app.tok);
-                self.app.release_sessions(released);
-            } else {
-                let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids[..self.kept]);
-                self.app.release_sessions(released);
-            }
+            self.finish_session();
         }
     }
 }

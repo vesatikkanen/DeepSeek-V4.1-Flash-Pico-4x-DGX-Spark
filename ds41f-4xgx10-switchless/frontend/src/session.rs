@@ -847,4 +847,28 @@ mod tests {
         assert!(t.trim_to(8, 0).is_empty());
         assert_eq!(t.len(), 2);
     }
+
+    /// A request that ends early (a reasoning stall, a repetition loop, a client that went away) is a
+    /// content problem, not a session-state one: the engine's state is sound, so the session must
+    /// survive and the next turn must reuse it. Only a failed terminal releases it.
+    #[test]
+    fn a_cancelled_request_keeps_its_session() {
+        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let mut t = SessionTable::new(8, 1 << 20);
+        let p1 = "You are a careful assistant who answers briefly and well.hello";
+        let (plan, _) = t.plan(p1, &tok, 1);
+        t.finish(plan.session_id, p1, &plan.ids, &tok.encode("Hi there."), &tok);
+        // the request was cancelled after the session was recorded: nothing is released
+        assert!(t.terminal(plan.session_id, plan.base_session_id, false).is_empty());
+        assert_eq!(t.len(), 1, "a cancelled request must not drop its session");
+        // the next turn continues in place, reusing what the cancelled one processed
+        let p2 = format!("{p1}Hi there.next");
+        let (plan2, _) = t.plan(&p2, &tok, 1);
+        assert_eq!(plan2.session_id, plan.session_id);
+        assert!(plan2.reused > 0, "the next turn must reuse the cancelled session's state");
+        // a failed terminal, by contrast, releases it
+        t.finish(plan2.session_id, &p2, &plan2.ids, &tok.encode("Sure."), &tok);
+        assert_eq!(t.terminal(plan2.session_id, plan2.base_session_id, true), vec![plan2.session_id]);
+        assert_eq!(t.len(), 0);
+    }
 }
