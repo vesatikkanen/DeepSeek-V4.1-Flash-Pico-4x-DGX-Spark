@@ -138,6 +138,12 @@ run `deploy` again, or run just that step:
 
 `--phase NAME` runs that step even if its marker says it finished: asking for it is the request.
 
+`build` is the one step whose marker is not enough on its own: `deploy` also rebuilds when the clone
+has moved past the binary (the commit `build` stamped beside `engine/build/server/dsgb10_rank` is not
+the clone's `HEAD`). A binary older than the recipe dies on a flag it does not know — `unknown argument
+--interleave-pct`, `SIGABRT`, and a restart loop — so the script refuses to start a service whose
+arguments the binary does not accept, and says which flag and how to rebuild.
+
 The twelve steps, in the order `deploy` runs them:
 
 | Step | What it does |
@@ -249,7 +255,7 @@ turns them all off. They are front-end arguments, so changing `FIXES` restarts t
 | The model card's sampler default | `--top-k 20` | `--top-k 0` |
 | A stall in reasoning is recovered, not ended | `--stall-recoveries 3` | `--stall-recoveries 0` |
 | A long prefill shares the clock with the sessions it paused | `--interleave-pct 50` | prefill first, whole |
-| The session table holds long conversations | `--table-sessions 512 --table-tokens 33554432` | 256 / 16M |
+| The session store holds long conversations | `--session-gib 18` (270 sessions of 64 MiB) | 12 GiB (~180) |
 | Repeated images reuse their prefix (`VISION=1` only) | `DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1` on every rank, `--image-prefix-cache` | off |
 
 These are always on, whatever `FIXES` says: the sampler's fix for random non-Latin tokens,
@@ -390,6 +396,16 @@ count. The exit code is the diagnosis:
 | 137 | `SIGKILL`: the kernel's OOM killer, or `service.sh`'s own kill of a rank that did not start |
 | 139 | `SIGSEGV`: a segfault |
 | 143 | `SIGTERM`: `service.sh` stopped it |
+
+`rc 134` with `unknown argument --flag` in `rank.0.log` is not a crash in the engine: the binary is
+older than the arguments the script passes. `service.sh check()` now refuses such a start (it greps the
+binary for every `--flag` in `DSGB10_ENGINE_ARGS`), so the failure is one message instead of a restart
+loop. Rebuild and restart:
+
+```bash
+./tools/deploy-switchless/deploy-switchless.sh redeploy     # rebuilds when the binary is behind the clone
+./tools/deploy-switchless/deploy-switchless.sh --phase build --phase serve   # or explicitly
+```
 
 ## Settings
 
