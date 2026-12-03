@@ -203,6 +203,14 @@ INTERLEAVE_PCT=${INTERLEAVE_PCT:-0}
 SESSION_GIB=${SESSION_GIB:-18}
 SESSION_MARGIN_GIB=${SESSION_MARGIN_GIB:-2}
 ENGRAM_CACHE_MIB=${ENGRAM_CACHE_MIB:-4096}
+# The slot layout: BIG_SLOTS slots of the full context (--max-ctx) and SLOTS - BIG_SLOTS of a sixteenth of
+# it. A slot of the full context costs kUnitMul (16) units of the small slots' memory, so the total is
+# BIG_SLOTS * 16 + (SLOTS - BIG_SLOTS) units, and the engine refuses more than kMaxUnits (144). Each unit
+# is about 61 MiB of device memory: 6 big and 32 small (128 units) is ~7.6 GiB, 6 big and 16 small (112
+# units) ~6.7 GiB, 6 big and 8 small (104 units) ~6.2 GiB. Lower SLOTS when the box is short of memory: a
+# client that needs more than a small slot's context (max-ctx / 16, 65536 here) can only use a big one.
+SLOTS=${SLOTS:-22}
+BIG_SLOTS=${BIG_SLOTS:-6}
 ABLIT_REPO=${ABLIT_REPO:-drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated}
 ABLIT_FILE=${ABLIT_FILE:-wo_b_l10_35_1017.safetensors}
 ABLIT_LAYERS=${ABLIT_LAYERS:-10-35}                  # the layers the overlay replaces
@@ -1512,7 +1520,7 @@ running_setting() {  # KEY
 serve_settings() {
   local addrs
   addrs=$(front_addrs)
-  local eargs="--max-ctx 1048576 --slots 38 --big-slots 6 --session-gib $SESSION_GIB"
+  local eargs="--max-ctx 1048576 --slots $SLOTS --big-slots $BIG_SLOTS --session-gib $SESSION_GIB"
   eargs+=" --session-margin-gib $SESSION_MARGIN_GIB --engram-cache-mib $ENGRAM_CACHE_MIB"
   eargs+=" --setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=640"
   eargs+=" --setenv DSGB10_BATCH_PREFILL=1024,4 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
@@ -1563,7 +1571,7 @@ serve_settings() {
   esac
   # --no-tuned: the recipe's plain arguments instead of the served set above.
   if [ "$TUNED" = 0 ]; then
-    eargs="--max-ctx 1048576 --slots 38 --big-slots 6 --session-gib $SESSION_GIB --setenv DSGB10_BUDGET=1"
+    eargs="--max-ctx 1048576 --slots $SLOTS --big-slots $BIG_SLOTS --session-gib $SESSION_GIB --setenv DSGB10_BUDGET=1"
   fi
   local fargs="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING"
   # --prediction lets a request's `prediction` field reach the engine as drafts (copy drafts use it);
