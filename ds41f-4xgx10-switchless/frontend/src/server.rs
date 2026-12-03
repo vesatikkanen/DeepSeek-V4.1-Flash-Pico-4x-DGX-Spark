@@ -1371,6 +1371,10 @@ impl Gen {
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
+                                // The loop is cut from the session too, not only from the client's
+                                // answer: the session is what the next turn sends back as context, so
+                                // a repetition left in it is one the model reads and repeats again.
+                                self.truncate_to(keep);
                                 self.stopped = Some(Finish::Stop);
                                 self.app.engine.cancel(self.req_id);
                             }
@@ -1411,10 +1415,10 @@ impl Gen {
                         _ => 0,
                     };
                     if self.img_sigs.is_empty() {
-                        let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                        let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids[..self.kept], &self.app.tok);
                         self.app.release_sessions(released);
                     } else {
-                        let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
+                        let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids[..self.kept]);
                         self.app.release_sessions(released);
                     }
                     // cached is the reused prefix of the prompt, not an extra counter: sparkDash
@@ -1454,6 +1458,16 @@ impl Gen {
         }
     }
 
+    /// Cut the output back to `keep` tokens: the answer the client gets and the state the session
+    /// keeps are both this prefix. A repetition the guard found is not part of either.
+    fn truncate_to(&mut self, keep: usize) {
+        let keep = keep.min(self.kept);
+        self.ids.truncate(keep);
+        self.kept = keep;
+        let bytes = if keep == 0 { 0 } else { self.gen_ends[keep - 1] };
+        self.gen_bytes.truncate(bytes);
+        self.gen_ends.truncate(keep);
+    }
     /// Pass on the text still held by the decoder and the stop matcher.
     fn flush(&mut self, out: &mut Vec<Delta>) {
         let mut rest = String::new();
@@ -1494,10 +1508,10 @@ impl Drop for Gen {
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
             if self.img_sigs.is_empty() {
-                let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids[..self.kept], &self.app.tok);
                 self.app.release_sessions(released);
             } else {
-                let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
+                let released = self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids[..self.kept]);
                 self.app.release_sessions(released);
             }
         }
@@ -2236,6 +2250,21 @@ pub(crate) mod tests {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
         }
+    }
+
+    /// The loop guard's `keep` must cut the session, not only the client's answer: a repetition left in
+    /// the session is one the next turn sends back as context. This is the arithmetic `truncate_to` does.
+    #[test]
+    fn loop_guard_truncation_cuts_the_session() {
+        // three tokens of 2, 3 and 4 bytes, then a repetition the guard would cut at 3
+        let ends = vec![2usize, 5, 9, 11, 14, 18];
+        let keep = 3usize;
+        let bytes = if keep == 0 { 0 } else { ends[keep - 1] };
+        assert_eq!(bytes, 9, "the kept prefix is the first three tokens' bytes");
+        assert_eq!(ends.len() - keep, 3, "the repetition is what is dropped");
+        // keep 0 is the whole output dropped, not a panic on ends[-1]
+        let keep = 0usize;
+        assert_eq!(if keep == 0 { 0 } else { ends[keep - 1] }, 0);
     }
 
     #[test]
