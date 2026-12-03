@@ -614,6 +614,7 @@ class Server {
   void loop() {
     const auto bp = batch_prefill_cfg();
     uint64_t coalesced_req = 0;
+    bool stalled = false;  // the last run could not start: wait for an event rather than spin on it
     while (!g_stop) {
       sweep();
       // A disk write never starts ahead of queued work or while peers decode.
@@ -628,10 +629,7 @@ class Server {
       }
       if (bp.first > 0) drain_io();
       if (bp.first > 0) {
-        while (!wait_.empty() && pick_slot({}, need_clamped(wait_.front())) >= 0) {
-          ready_.push_back(std::move(wait_.front()));
-          wait_.pop_front();
-        }
+        while (take_wait()) {}
         coalesce_ready(bp, coalesced_req);
         if ((int)ready_.size() >= bp.second && try_batch_start(bp.first, bp.second)) continue;
       }
@@ -640,11 +638,12 @@ class Server {
         Request rq = std::move(ready_.front());
         ready_.pop_front();
         admit(std::move(rq));
-      } else if (!wait_.empty() && pick_slot({}, need_clamped(wait_.front())) >= 0) {
-        Request rq = std::move(wait_.front());
-        wait_.pop_front();
+      } else if (take_wait()) {
+        Request rq = std::move(ready_.front());
+        ready_.pop_front();
         admit(std::move(rq));
-      } else if (io_.pop(e, rot_.empty() ? 250 : 0)) {
+      } else if (io_.pop(e, rot_.empty() || stalled ? 250 : 0)) {
+        stalled = false;
         if (e.release) {
           if (flying_.count(e.session)) later_.insert(e.session);
           else release(e.session);
@@ -662,7 +661,9 @@ class Server {
           }
         }
       } else if (!rot_.empty()) {
-        run();
+        // A run that could not start (every flight at the front needs a slot that is taken) waits for an
+        // event: a request ending frees one, and the loop comes back to it.
+        stalled = !run();
       }
     }
     // the stop ends what is paused or held with an error (Io::stopping): "the server is stopping"
@@ -1133,15 +1134,38 @@ class Server {
     if (!err.empty()) std::printf("serve: request %llu: %s\n", (unsigned long long)rq.h.req_id, err.c_str());
   }
 
+  // Whether a submit can have a slot now, as go() would find one: its session's own (a plain request
+  // continues in it), its base's (a fork takes it when no request of the base is in flight), or one
+  // pick_slot() finds. A heuristic only: go() is the one that decides, and a request it finds no slot for
+  // waits for one (it does not end the server).
+  bool can_start(const Request& rq, const std::set<uint64_t>& keep = {}) const {
+    const int need = need_clamped(rq);
+    const auto it = sess_.find(rq.h.session_id);
+    if (it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need)) return true;
+    if (it == sess_.end() && rq.h.base_session_id) {  // a fork: its base's slot, when the base is idle
+      const auto b = sess_.find(rq.h.base_session_id);
+      if (b != sess_.end() && b->second.slot >= 0 && !flying_.count(rq.h.base_session_id) && fits(b->second.slot, need))
+        return true;
+    }
+    return pick_slot(keep, need) >= 0;
+  }
   // A submit: held while its session is in flight (a session's requests run one at a time); waiting while
   // no slot can be had (every slot's session in flight, and no time-slicing); else started.
   void admit(Request&& rq) {
     if (flying_.count(rq.h.session_id)) return held_.push_back(std::move(rq));
-    const auto it = sess_.find(rq.h.session_id);
-    const int need = need_clamped(rq);
-    if ((it == sess_.end() || it->second.slot < 0 || !fits(it->second.slot, need)) && pick_slot({}, need) < 0)
-      return wait_.push_back(std::move(rq));
+    if (!can_start(rq)) return wait_.push_back(std::move(rq));
     start(std::move(rq));
+  }
+  // The first request waiting for a slot that can have one now, to ready_ (one that needs a big slot does
+  // not hold up the ones behind it that fit a small one). False: none.
+  bool take_wait() {
+    for (auto it = wait_.begin(); it != wait_.end(); ++it)
+      if (can_start(*it)) {
+        ready_.push_back(std::move(*it));
+        wait_.erase(it);
+        return true;
+      }
+    return false;
   }
 
   // Wave 4A / 10C: batch >= min_n simultaneous short cold or warm-prefix prompts (<= max_tok new tokens,
@@ -1622,9 +1646,13 @@ class Server {
     }
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
     flying_.insert(h.session_id);
-    if (go(f, false)) {  // it decodes in the next run, first
+    bool no_slot = false;
+    if (go(f, false, {}, &no_slot)) {  // it decodes in the next run, first
       f.t_paused = now_s();
       rot_.push_front(std::move(f));
+    } else if (no_slot) {  // no slot could be had after all: it waits for one
+      flying_.erase(h.session_id);
+      wait_.push_back(std::move(f.rq));
     }
   }
 
@@ -1632,9 +1660,10 @@ class Server {
   // session lost its slot, which runs the prompt and the tokens sent so far (the session holds them: it
   // restarts at their last position, exact continuation, one row; `keep`: the sessions whose slots it may
   // not take). Either way it sends a token, the flight's next to feed, and leaves its session live in the
-  // slot; false when that token (or a cancel) ended the request. The sampler's noise is a function of the
-  // seed and the position, so a request run in pieces samples what a single run would.
-  bool go(Flight& f, bool resume, const std::set<uint64_t>& keep = {}) {
+  // slot; false when that token (or a cancel) ended the request, or when no slot could be had (`no_slot`
+  // set: nothing ran, and the flight waits for one). The sampler's noise is a function of the seed and the
+  // position, so a request run in pieces samples what a single run would.
+  bool go(Flight& f, bool resume, const std::set<uint64_t>& keep = {}, bool* no_slot = nullptr) {
     const fe::SubmitHeader& h = f.rq.h;
     const double t0 = now_s();
     std::vector<int32_t> cont;
@@ -1734,7 +1763,13 @@ class Server {
       }
     }
     if (s < 0) s = pick_slot(keep, need);
-    if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
+    // An image request whose session holds a slot but no restart point of it was usable: its own slot is
+    // still the place to run it (a cold start there), and pick_slot() skips it (the session is in flight).
+    if (s < 0 && S && S->slot >= 0 && fits(S->slot, need) && !keep.count(h.session_id)) s = S->slot;
+    if (s < 0) {  // no slot can be had now (a big slot's request while every one is taken): the flight waits
+      if (no_slot) *no_slot = true;
+      return false;
+    }
     const bool src_live = src && src->slot == s;
     if (src) p = std::min(lcp(src->hist, prompt), n - 1);
     if (!image_request && src) pl = choose(*src, src_live, p, n);
@@ -2142,8 +2177,9 @@ class Server {
   // together (batch_loop, a row of each per step) or one alone (the speculative loop, with drafts). Each runs
   // to its end, or until a new request that can have a slot pauses them all (prefill first), or, while
   // requests wait for a slot, for a turn of o_.slice tokens. Then they wait again: the paused ones first, in
-  // their order, those whose turn is over last.
-  void run() {
+  // their order, those whose turn is over last. False: nothing ran (every flight at the front needs a slot
+  // that is taken), so the caller waits for an event rather than spinning.
+  bool run() {
     std::vector<Flight> fl;
     std::set<uint64_t> keep;
     std::deque<Flight> later;  // big_slots / loop isolation
@@ -2159,18 +2195,29 @@ class Server {
       const auto it = sess_.find(f.rq.h.session_id);
       const int need = need_clamped(f.rq);
       const bool live = it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need);
-      if (!live && pick_slot(keep, need) < 0) {
+      f.paused_s += now_s() - f.t_paused;
+      // A flight that needs a slot and cannot have one now is put back without the work of go() (which
+      // would load its state from the store only to find no slot for it).
+      if (!live && !can_start(f.rq, keep)) {
+        f.t_paused = now_s();
         later.push_back(std::move(f));
         continue;
       }
       f.paused_s += now_s() - f.t_paused;
-      if (!live && !go(f, true, keep)) continue;
+      bool no_slot = false;
+      if (!live && !go(f, true, keep, &no_slot)) {
+        if (no_slot) {  // a slot went to a flight ahead of it: it waits for the next run
+          f.t_paused = now_s();
+          later.push_back(std::move(f));
+        }
+        continue;
+      }
       if (!have_loop_mode) { have_loop_mode = true; want_loop = f_loop; }
       keep.insert(f.rq.h.session_id);
       fl.push_back(std::move(f));
     }
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
-    if (fl.empty()) return;
+    if (fl.empty()) return false;
     const bool turns = o_.slice > 0 && !rot_.empty();  // requests wait for a slot: a turn each
     std::vector<uint32_t> why(fl.size());
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns);
@@ -2183,6 +2230,7 @@ class Server {
       else finish(fl[k], why[k]);
     }
     for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
+    return true;
   }
 
   // Session S's history for a run that feeds the flight's next token at pos: the positions before it (one
