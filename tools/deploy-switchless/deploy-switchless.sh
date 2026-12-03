@@ -153,10 +153,11 @@ CKPT=${CKPT:-$WORK/DeepSeek-V4.1-Flash-1017}         # the checkpoint's director
 MODEL_VARIANT=${MODEL_VARIANT:-official}             # official (alias: normal) | abliterated
 VARIANT_EXPLICIT=0                                   # 1 when --official/--abliterated/--variant/--model/use was given
 # FIXES=1 (the default; --fixes / --no-fixes) turns on every pico-dgx-ds4 fix that has a switch:
-# streamed tool-call arguments, the model card's top_k 20, three reasoning-stall recoveries and, with
-# VISION=1, the engine's image prefix cache. The rest (the sampler's non-Latin token fix, reserved-token
-# filtering, the DSML quarantine, /metrics, the session trim, fork pinning) are always on. FIXES=0
-# serves with the switchable ones off: top_k 0, no stall recovery, whole tool calls, no image cache.
+# streamed tool-call arguments, the model card's top_k 20, three reasoning-stall recoveries, the
+# prefill interleave (--interleave-pct 50) and, with VISION=1, the engine's image prefix cache. The
+# rest (the sampler's non-Latin token fix, reserved-token filtering, the DSML quarantine, /metrics, the
+# session trim, fork pinning) are always on. FIXES=0 serves with the switchable ones off: top_k 0, no
+# stall recovery, whole tool calls, no prefill interleave, no image cache.
 FIXES=${FIXES:-1}
 ABLIT_REPO=${ABLIT_REPO:-drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated}
 ABLIT_FILE=${ABLIT_FILE:-wo_b_l10_35_1017.safetensors}
@@ -1489,6 +1490,9 @@ serve_settings() {
   # the engine reads the variable (every rank, through --setenv), dsfront its own flag.
   if [ "$FIXES" = 1 ]; then
     fargs+=" --top-k 20 --stall-recoveries 3 --stream-tool-args"
+    # A long prefill no longer silences the sessions it paused: they decode for half of each chunk's
+    # time (docs/engine.md, "Prefill interleave"). Off upstream, so it is a fix here.
+    eargs+=" --interleave-pct 50"
     if [ "$VISION" = 1 ]; then
       eargs+=" --setenv DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1"
       fargs+=" --image-prefix-cache"

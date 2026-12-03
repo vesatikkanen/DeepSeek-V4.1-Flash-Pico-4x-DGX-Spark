@@ -248,6 +248,7 @@ turns them all off. They are front-end arguments, so changing `FIXES` restarts t
 | Tool-call arguments streamed as they are generated | `--stream-tool-args` | whole calls at the end |
 | The model card's sampler default | `--top-k 20` | `--top-k 0` |
 | A stall in reasoning is recovered, not ended | `--stall-recoveries 3` | `--stall-recoveries 0` |
+| A long prefill shares the clock with the sessions it paused | `--interleave-pct 50` | prefill first, whole |
 | Repeated images reuse their prefix (`VISION=1` only) | `DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1` on every rank, `--image-prefix-cache` | off |
 
 These are always on, whatever `FIXES` says: the sampler's fix for random non-Latin tokens,
