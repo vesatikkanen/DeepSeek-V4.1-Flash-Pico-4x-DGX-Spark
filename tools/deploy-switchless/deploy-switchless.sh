@@ -1468,7 +1468,7 @@ running_setting() {  # KEY
 serve_settings() {
   local addrs
   addrs=$(front_addrs)
-  local eargs="--max-ctx 1048576 --slots 126 --big-slots 1 --session-gib 18"
+  local eargs="--max-ctx 1048576 --slots 38 --big-slots 6 --session-gib 18"
   eargs+=" --setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=640"
   eargs+=" --setenv DSGB10_BATCH_PREFILL=1024,4 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   eargs+=" --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1"
@@ -1518,7 +1518,7 @@ serve_settings() {
   esac
   # --no-tuned: the recipe's plain arguments instead of the served set above.
   if [ "$TUNED" = 0 ]; then
-    eargs="--max-ctx 1048576 --slots 126 --big-slots 1 --session-gib 18 --setenv DSGB10_BUDGET=1"
+    eargs="--max-ctx 1048576 --slots 38 --big-slots 6 --session-gib 18 --setenv DSGB10_BUDGET=1"
   fi
   local fargs="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING"
   # --prediction lets a request's `prediction` field reach the engine as drafts (copy drafts use it);
