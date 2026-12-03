@@ -35,7 +35,9 @@
 # serves with these settings alone. So `deploy` is safe to repeat, and `start` is the same as
 # `--phase serve`.
 #
-# Settings come from the environment (the block below). The fleet file is written from the template in
+# Settings come from the environment (the block below), and from a .env beside this script (or at
+# ENV_FILE) for the ones a ring wants to keep: KEY=VALUE lines, the environment winning over the file.
+# The fleet file is written from the template in
 # this script unless it already exists or FLEET_SRC names one. The template is one particular ring
 # (qspark01-04, 192.168.2.102-104): another ring edits the file's hostnames and addresses, and
 # preflight stops with what to change if they are not on the boxes.
@@ -110,6 +112,34 @@ set -euo pipefail
 
 # ---------------------------------------------------------------- settings (environment overrides)
 
+# A .env beside this script (or at $ENV_FILE) sets any of the variables below, so a ring's settings
+# live in a file instead of a shell history. The environment wins over the file, and the file wins over
+# the defaults: `INTERLEAVE_PCT=0 ./deploy-switchless.sh restart` overrides a file that says 50.
+# Only KEY=VALUE lines are read (a leading `export` is allowed, `#` starts a comment), so nothing in the
+# file is executed.
+ENV_FILE=${ENV_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.env}
+if [ -r "$ENV_FILE" ]; then
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    _line=${_line#"${_line%%[![:space:]]*}"}  # leading space
+    case $_line in '' | '#'*) continue ;; esac
+    _line=${_line#export }
+    case $_line in *=*) ;; *) continue ;; esac
+    _key=${_line%%=*}
+    _key=${_key%"${_key##*[![:space:]]}"}  # trailing space before the =
+    case $_key in [!A-Za-z_]* | *[!A-Za-z0-9_]*) continue ;; esac
+    _val=${_line#*=}
+    _val=${_val#"${_val%%[![:space:]]*}"}
+    _val=${_val%"${_val##*[![:space:]]}"}
+    case $_val in
+      \"*\") _val=${_val#\"} _val=${_val%\"} ;;
+      \'*\') _val=${_val#\'} _val=${_val%\'} ;;
+    esac
+    # The environment wins: only set what is not already set.
+    if [ -z "${!_key+x}" ]; then export "$_key=$_val"; fi
+  done < "$ENV_FILE"
+  unset _line _key _val
+fi
+
 UPSTREAM_URL=https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git
 # What a plain run deploys: the repository the script is in, at REPO_REF (main). That is what a reader
 # of the repo expects, and it is what this script ships as.
@@ -153,12 +183,26 @@ CKPT=${CKPT:-$WORK/DeepSeek-V4.1-Flash-1017}         # the checkpoint's director
 MODEL_VARIANT=${MODEL_VARIANT:-official}             # official (alias: normal) | abliterated
 VARIANT_EXPLICIT=0                                   # 1 when --official/--abliterated/--variant/--model/use was given
 # FIXES=1 (the default; --fixes / --no-fixes) turns on every pico-dgx-ds4 fix that has a switch:
-# streamed tool-call arguments, the model card's top_k 20, three reasoning-stall recoveries, the
-# prefill interleave (--interleave-pct 50) and, with VISION=1, the engine's image prefix cache. The
-# rest (the sampler's non-Latin token fix, reserved-token filtering, the DSML quarantine, /metrics, the
-# session trim, fork pinning) are always on. FIXES=0 serves with the switchable ones off: top_k 0, no
-# stall recovery, whole tool calls, no prefill interleave, no image cache.
+# streamed tool-call arguments, the model card's top_k 20, three reasoning-stall recoveries and, with
+# VISION=1, the engine's image prefix cache. The rest (the sampler's non-Latin token fix,
+# reserved-token filtering, the DSML quarantine, /metrics, the session trim, fork pinning) are always
+# on. FIXES=0 serves with the switchable ones off: top_k 0, no stall recovery, whole tool calls, no
+# image cache. The prefill interleave is separate (INTERLEAVE_PCT, off by default).
 FIXES=${FIXES:-1}
+# The prefill interleave (--interleave-pct): after each prefill chunk, the requests it paused decode for
+# this percentage of that chunk's time. 0 turns it off, so a prefill runs to its end before anything else
+# decodes. It is a throughput trade: a long prefill no longer silences the sessions it paused, but the
+# prefill itself takes that much longer, and the extra decode steps compete with the prefill's own Engram
+# lookups. Off by default: on a ring that is short of memory the interleaved decode made prompt
+# processing look like a hang.
+INTERLEAVE_PCT=${INTERLEAVE_PCT:-0}
+# The engine's session store and the memory it leaves alone. --session-gib is the ceiling; every rank
+# reserves the smallest offer of (free device memory less SESSION_MARGIN_GIB, available host memory less
+# the margin and the Engram cache), so the margin and the cache are what actually decide it. Lower them
+# when the box is short of memory: the engine logs the offer it took at startup.
+SESSION_GIB=${SESSION_GIB:-18}
+SESSION_MARGIN_GIB=${SESSION_MARGIN_GIB:-2}
+ENGRAM_CACHE_MIB=${ENGRAM_CACHE_MIB:-4096}
 ABLIT_REPO=${ABLIT_REPO:-drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated}
 ABLIT_FILE=${ABLIT_FILE:-wo_b_l10_35_1017.safetensors}
 ABLIT_LAYERS=${ABLIT_LAYERS:-10-35}                  # the layers the overlay replaces
@@ -1468,7 +1512,8 @@ running_setting() {  # KEY
 serve_settings() {
   local addrs
   addrs=$(front_addrs)
-  local eargs="--max-ctx 1048576 --slots 38 --big-slots 6 --session-gib 18"
+  local eargs="--max-ctx 1048576 --slots 38 --big-slots 6 --session-gib $SESSION_GIB"
+  eargs+=" --session-margin-gib $SESSION_MARGIN_GIB --engram-cache-mib $ENGRAM_CACHE_MIB"
   eargs+=" --setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=640"
   eargs+=" --setenv DSGB10_BATCH_PREFILL=1024,4 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   eargs+=" --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1"
@@ -1518,7 +1563,7 @@ serve_settings() {
   esac
   # --no-tuned: the recipe's plain arguments instead of the served set above.
   if [ "$TUNED" = 0 ]; then
-    eargs="--max-ctx 1048576 --slots 38 --big-slots 6 --session-gib 18 --setenv DSGB10_BUDGET=1"
+    eargs="--max-ctx 1048576 --slots 38 --big-slots 6 --session-gib $SESSION_GIB --setenv DSGB10_BUDGET=1"
   fi
   local fargs="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING"
   # --prediction lets a request's `prediction` field reach the engine as drafts (copy drafts use it);
@@ -1534,9 +1579,10 @@ serve_settings() {
   # the engine reads the variable (every rank, through --setenv), dsfront its own flag.
   if [ "$FIXES" = 1 ]; then
     fargs+=" --top-k 20 --stall-recoveries 3 --stream-tool-args"
-    # A long prefill no longer silences the sessions it paused: they decode for half of each chunk's
-    # time (docs/engine.md, "Prefill interleave"). Off upstream, so it is a fix here.
-    eargs+=" --interleave-pct 50"
+    # A long prefill no longer silences the sessions it paused: they decode for a share of each chunk's
+    # time (docs/engine.md, "Prefill interleave"). Off upstream, so it is a fix here; INTERLEAVE_PCT=0
+    # leaves it out.
+    [ "$INTERLEAVE_PCT" != 0 ] && eargs+=" --interleave-pct $INTERLEAVE_PCT"
     if [ "$VISION" = 1 ]; then
       eargs+=" --setenv DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1"
       fargs+=" --image-prefix-cache"
