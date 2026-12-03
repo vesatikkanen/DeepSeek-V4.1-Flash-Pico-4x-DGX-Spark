@@ -200,7 +200,7 @@ INTERLEAVE_PCT=${INTERLEAVE_PCT:-0}
 # reserves the smallest offer of (free device memory less SESSION_MARGIN_GIB, available host memory less
 # the margin and the Engram cache), so the margin and the cache are what actually decide it. Lower them
 # when the box is short of memory: the engine logs the offer it took at startup.
-SESSION_GIB=${SESSION_GIB:-18}
+SESSION_GIB=${SESSION_GIB:-12}
 SESSION_MARGIN_GIB=${SESSION_MARGIN_GIB:-2}
 ENGRAM_CACHE_MIB=${ENGRAM_CACHE_MIB:-4096}
 # The slot layout: BIG_SLOTS slots of the full context (--max-ctx) and SLOTS - BIG_SLOTS of a sixteenth of
@@ -1580,8 +1580,8 @@ serve_settings() {
   # The encoder's address: this script runs the encoder itself (vision_start), so it names it here.
   [ "$VISION" = 1 ] && fargs+=" --vision-addr 127.0.0.1:$VISION_PORT"
   # The session table's limits (docs/engine.md): 16M ids is about 1 GiB at full, and holds ~160
-  # conversations of 100k tokens. The engine's session store is sized to match (--session-gib 18:
-  # 270 sessions of 64 MiB), so the table's limit is the one that binds rather than the engine's.
+  # conversations of 100k tokens. The engine's session store is sized to match (--session-gib 12:
+  # 180 sessions of 64 MiB), so the table's limit is the one that binds rather than the engine's.
   fargs+=" --table-sessions 256 --table-tokens 16777216"
   # FIXES: the switchable fixes, all on or all off. The image prefix cache is opt-in on both sides:
   # the engine reads the variable (every rank, through --setenv), dsfront its own flag.
