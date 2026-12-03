@@ -424,6 +424,36 @@ need_bins() {  # the engine's tools this phase runs
   done
 }
 
+# The flags in an engine argument list that the binary does not know, one per line. A binary built
+# before a flag was added dies on it (die("unknown argument"), SIGABRT) and service.sh restarts it into
+# the same death, so the mismatch is caught before anything is stopped: the running service is left
+# alone and the message says what to do. service.sh check() makes the same test at start.
+engine_flags_missing() {  # binary arguments
+  local bin=$1 f skip= have
+  local -a words flags=() missing=()
+  read -ra words <<< "$2" || true
+  for f in "${words[@]}"; do
+    if [ -n "$skip" ]; then skip=; continue; fi  # --setenv's value is not a flag
+    case $f in
+      --setenv) skip=1 ;;
+      --*) flags+=("$f") ;;
+    esac
+  done
+  [ ${#flags[@]} -gt 0 ] || return 0
+  have=$(grep -oaE -- '--[a-z0-9][a-z0-9-]*' "$bin" 2> /dev/null | sort -u || true)
+  for f in "${flags[@]}"; do
+    grep -qxF -- "$f" <<< "$have" || missing+=("$f")
+  done
+  [ ${#missing[@]} -eq 0 ] || printf '%s\n' "${missing[@]}"
+}
+
+need_engine_flags() {  # the engine's arguments
+  local bin=$SRC/engine/build/server/dsgb10_rank missing
+  [ -x "$bin" ] || die "no $bin: run --phase build first"
+  missing=$(engine_flags_missing "$bin" "$1") || true
+  [ -z "$missing" ] || die "$bin does not know $(tr '\n' ' ' <<< "$missing" | sed 's/ $//'), which this script passes: it was built before that flag (./deploy-switchless.sh --phase build, or redeploy)"
+}
+
 # Every directory the fleet file names (and the checkpoint's): the service writes its files in them, so
 # they must be there, or be creatable, before anything else runs. A mount point that is not mounted is
 # the usual cause of a failure here.
@@ -861,6 +891,13 @@ built_commit() {
   [ -r "$f" ] && cat "$f"
 }
 
+# The commit the engine binary in the clone was built from (phase_build writes it beside the binary).
+# Empty when the binary predates that stamp, which is itself a reason to rebuild.
+binary_commit() {
+  local f=$SRC/engine/build/server/build.commit
+  [ -r "$f" ] && cat "$f"
+}
+
 # 1 if the clone is at a different commit than the one the service was built from
 recipe_changed() {
   local now built
@@ -1219,6 +1256,9 @@ phase_build() {
   (cd "$SRC/frontend" && cargo build --release -j "$JOBS")
   [ -x "$SRC/engine/build/server/dsgb10_rank" ] || die "no engine/build/server/dsgb10_rank"
   [ -x "$SRC/frontend/target/release/dsfront" ] || die "no frontend/target/release/dsfront"
+  # What this binary was built from, beside it: redeploy compares it with the clone, so a clone that
+  # moved without a build is rebuilt rather than served (a stale binary dies on a flag it does not know).
+  git -C "$REPO" rev-parse HEAD > "$SRC/engine/build/server/build.commit" 2> /dev/null || true
   step "engine/build/server/dsgb10_rank and frontend/target/release/dsfront are built"
   # The ConnectX-7 RDMA-TX tagger, for the hardware hairpin (networking/setup-nic-hairpin.sh). Only
   # HAIRPIN=1 uses it, and a box without libmlx5-dev still serves text: a warning, not a failure.
@@ -1428,7 +1468,7 @@ running_setting() {  # KEY
 serve_settings() {
   local addrs
   addrs=$(front_addrs)
-  local eargs="--max-ctx 1048576 --slots 126 --big-slots 1"
+  local eargs="--max-ctx 1048576 --slots 126 --big-slots 1 --session-gib 18"
   eargs+=" --setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=640"
   eargs+=" --setenv DSGB10_BATCH_PREFILL=1024,4 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   eargs+=" --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1"
@@ -1478,7 +1518,7 @@ serve_settings() {
   esac
   # --no-tuned: the recipe's plain arguments instead of the served set above.
   if [ "$TUNED" = 0 ]; then
-    eargs="--max-ctx 1048576 --slots 126 --big-slots 1 --setenv DSGB10_BUDGET=1"
+    eargs="--max-ctx 1048576 --slots 126 --big-slots 1 --session-gib 18 --setenv DSGB10_BUDGET=1"
   fi
   local fargs="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING"
   # --prediction lets a request's `prediction` field reach the engine as drafts (copy drafts use it);
@@ -1486,11 +1526,10 @@ serve_settings() {
   [ "$TUNED" = 1 ] && fargs+=" --prediction --max-image-rows-in-flight 40000"
   # The encoder's address: this script runs the encoder itself (vision_start), so it names it here.
   [ "$VISION" = 1 ] && fargs+=" --vision-addr 127.0.0.1:$VISION_PORT"
-  # The session table's limits (docs/engine.md): 32M ids is about 2 GiB at full, and holds ~320
-  # conversations of 100k tokens. The engine's own ceiling is its session store (--session-gib, 12 GiB
-  # by default, ~180 sessions of 64 MiB), and dsfront trims to what the engine reports, so this is the
-  # ceiling only when the engine's is raised to match.
-  fargs+=" --table-sessions 512 --table-tokens 33554432"
+  # The session table's limits (docs/engine.md): 16M ids is about 1 GiB at full, and holds ~160
+  # conversations of 100k tokens. The engine's session store is sized to match (--session-gib 18:
+  # 270 sessions of 64 MiB), so the table's limit is the one that binds rather than the engine's.
+  fargs+=" --table-sessions 256 --table-tokens 16777216"
   # FIXES: the switchable fixes, all on or all off. The image prefix cache is opt-in on both sides:
   # the engine reads the variable (every rank, through --setenv), dsfront its own flag.
   if [ "$FIXES" = 1 ]; then
@@ -1680,6 +1719,7 @@ phase_serve() {
 
   # Checked first, in this shell, and before anything is stopped: a failure here leaves a running
   # service alone.
+  need_engine_flags "$eargs"
   vision_preflight || exit 1
 
   # Idempotent: a service already serving with these settings is left alone (a restart drops the
@@ -1834,21 +1874,25 @@ crash() {
 # Engram shards are not touched (they are the model, not the code), so this is minutes, not hours.
 redeploy() {
   load_fleet
-  local before after built
+  local before after built bbuilt
   before=$(git -C "$REPO" rev-parse HEAD 2> /dev/null || echo none)
-  built=$(built_commit)
+  built=$(built_commit) || built=
   log "fetching $(target_ref)"
   phase_clone
   after=$(git -C "$REPO" rev-parse HEAD)
-  # rebuild when the fetch moved the clone, or when the service was built from another commit (a
-  # --phase clone since then, or a first run that never recorded one)
-  if [ "$before" = "$after" ] && [ "$built" = "$after" ] && [ "$FORCE" = 0 ]; then
+  bbuilt=$(binary_commit) || bbuilt=
+  # rebuild when the fetch moved the clone, when the service was built from another commit (a --phase
+  # clone since then, or a first run that never recorded one), or when the binary in the clone is not
+  # the one this commit built: a binary older than the recipe dies on a flag it does not know.
+  if [ "$before" = "$after" ] && [ "$built" = "$after" ] && [ "$bbuilt" = "$after" ] && [ "$FORCE" = 0 ]; then
     step "the recipe is already at $after and the service was built from it: nothing to rebuild (--force rebuilds anyway)"
   else
     if [ "$before" != "$after" ]; then
       step "the recipe moved: $before -> $after"
     elif [ "$built" != "$after" ]; then
       step "the service was built from ${built:-nothing}, the clone is at $after"
+    elif [ "$bbuilt" != "$after" ]; then
+      step "the engine binary was built from ${bbuilt:-nothing}, the clone is at $after"
     fi
     log "rebuilding"
     phase_build
@@ -1856,6 +1900,9 @@ redeploy() {
   log "restarting the service"
   # Checked before the stop: a failure here must not leave the service down.
   need_model_files
+  local eargs
+  { read -r _; read -r eargs; } < <(serve_settings)
+  need_engine_flags "$eargs"
   vision_preflight || exit 1
   service_stop
   service_start || die "the restart failed: ./deploy-switchless.sh logs"
@@ -2089,10 +2136,15 @@ main() {
     # A phase named with --phase runs even if its marker says it finished: asking for it is the
     # request. serve is never skipped either, because it is idempotent itself (it leaves a service
     # that already serves with these settings alone), so `deploy` always ends by making sure the
-    # service is up.
+    # service is up. build is not skipped when the clone moved past the binary either: a marker from
+    # an earlier commit would otherwise serve a binary that predates the flags this script passes.
     if [ "$p" != serve ] && [ ${#ONLY[@]} -eq 0 ] && [ -f "$STATE/$p.done" ] && [ "$FORCE" = 0 ]; then
-      log "$p: done already ($STATE/$p.done)"
-      continue
+      if [ "$p" = build ] && [ "$(binary_commit || true)" != "$(git -C "$REPO" rev-parse HEAD 2> /dev/null || true)" ]; then
+        log "$p: the clone moved past the binary ($(binary_commit || true)): building again"
+      else
+        log "$p: done already ($STATE/$p.done)"
+        continue
+      fi
     fi
     log "$p"
     "phase_$p"

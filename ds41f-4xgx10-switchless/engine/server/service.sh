@@ -107,6 +107,30 @@ health_ok() {
   for c in $(health); do [ "$c" = 200 ] || return 1; done
 }
 
+# The flags in an engine argument list that the binary does not know, one per line. A binary built
+# before a flag was added dies on it (die("unknown argument"), SIGABRT) and the supervisor restarts it
+# into the same death, so the mismatch is caught before the start instead: one message, no restart loop.
+# The flags are the binary's own string literals (main.cpp's parse()), so one pass over it collects them
+# all; the match is greedy, so --spec-drafts is not read as --spec.
+engine_flags_missing() {  # binary arguments
+  local bin=$1 f skip= have
+  local -a words flags=() missing=()
+  read -ra words <<< "$2" || true
+  for f in "${words[@]}"; do
+    if [ -n "$skip" ]; then skip=; continue; fi  # --setenv's value is not a flag
+    case $f in
+      --setenv) skip=1 ;;
+      --*) flags+=("$f") ;;
+    esac
+  done
+  [ ${#flags[@]} -gt 0 ] || return 0
+  have=$(grep -oaE -- '--[a-z0-9][a-z0-9-]*' "$bin" 2> /dev/null | sort -u || true)
+  for f in "${flags[@]}"; do
+    grep -qxF -- "$f" <<< "$have" || missing+=("$f")
+  done
+  [ ${#missing[@]} -eq 0 ] || printf '%s\n' "${missing[@]}"
+}
+
 check() {
   local a
   [ -n "$(addrs)" ] || die "DSGB10_ADDR is empty"
@@ -129,6 +153,9 @@ check() {
   else
     [ -x "$BIN" ] || die "no engine binary $BIN (cmake --build engine/build)"
     grep -qa -- --disk-tag "$BIN" || die "$BIN predates kept sessions (no --disk-tag), which this script passes: cmake --build engine/build"
+    local missing
+    missing=$(engine_flags_missing "$BIN" "$EARGS") || true
+    [ -z "$missing" ] || die "$BIN does not know $(tr '\n' ' ' <<< "$missing" | sed 's/ $//'), which DSGB10_ENGINE_ARGS passes: it was built before that flag (cmake --build engine/build)"
   fi
   [ -x "$FBIN" ] || die "no front-end binary $FBIN (cargo build --release in frontend/)"
 }
