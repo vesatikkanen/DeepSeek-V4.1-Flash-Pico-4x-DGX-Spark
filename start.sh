@@ -46,7 +46,7 @@ test -s "$API_KEY_FILE" || { echo "ERROR: Missing API key at $API_KEY_FILE"; exi
 
 # Common lossless core flags
 ARGS=(
-  "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "--big-slots" "$BIG_SLOTS" "--session-gib" "${SESSION_GIB:-18}"
+  "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "--big-slots" "$BIG_SLOTS" "--session-gib" "${SESSION_GIB:-12}"
   "--setenv" "DSGB10_BUDGET=1" "--setenv" "DSGB10_DRAFT1=6" "--setenv" "DSGB10_WIDE=$WIDE_ROWS"
   "--setenv" "DSGB10_BATCH_PREFILL=1024,4" "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   "--draft-head4" "--draft-markov8" "--setenv" "DSGB10_HEAD4_C1=1"
