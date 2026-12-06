@@ -76,8 +76,10 @@ Caveats recorded before adopting it:
 way to run it, and it is safe because `origin/main` (`c870ce4`, Wave 11) is an ancestor of
 `port/wave12`, so the script's "merge REPO_REF into the ref" step is a no-op.
 
-- New: `./deploy-switchless.sh redeploy --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git --ref port/wave12`
-- Current: `./deploy-switchless.sh redeploy --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git --ref port/our-fixes`
+- Default now: `./deploy-switchless.sh redeploy` deploys the fork's `port/wave12` (`REPO_URL`
+  defaults to the fork, `REPO_REF` to `port/wave12`).
+- Explicit: `./deploy-switchless.sh redeploy --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git --ref port/wave12`
+- Previous: `./deploy-switchless.sh redeploy --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git --ref port/our-fixes`
 
 Both are idempotent and both rebuild + restart. `need_engine_flags` refuses to start a binary
 that predates a flag the script passes, so a stale build fails loudly instead of silently.

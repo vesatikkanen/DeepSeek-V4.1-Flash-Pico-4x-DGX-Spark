@@ -190,19 +190,19 @@ By default, the repository the script is in, at whatever that clone has **checke
 a reader of this repo expects, and it means the script never moves your working tree off your branch.
 
 ```bash
-git checkout main
-./tools/deploy-switchless/deploy-switchless.sh redeploy             # this repo at main
-./tools/deploy-switchless/deploy-switchless.sh redeploy --pr 2      # a pull request's head, merged with main
+git checkout port/wave12
+./tools/deploy-switchless/deploy-switchless.sh redeploy             # this repo at port/wave12
+./tools/deploy-switchless/deploy-switchless.sh redeploy --pr 2      # a pull request's head, merged with port/wave12
 ./tools/deploy-switchless/deploy-switchless.sh redeploy --ref <sha> # any commit, branch or tag
 ./tools/deploy-switchless/deploy-switchless.sh redeploy --repo URL --ref <branch>   # a fork's branch
 ```
 
-Outside the clone (the script cloned the recipe itself), the default is `REPO_REF` (`main`), since
+Outside the clone (the script cloned the recipe itself), the default is `REPO_REF` (`port/wave12`), since
 there is no working tree of yours to respect.
 
 A pull request's head lives in the base repository as `refs/pull/<n>/head`, so `--pr` needs no fork
-named. A PR's head is usually behind `main`, so the script merges `main` into it on a local branch
-`deploy-<ref>` (nothing is pushed); a conflict stops it with a message.
+named. A PR's head is usually behind `port/wave12`, so the script merges `port/wave12` into it on a local
+branch `deploy-<ref>` (nothing is pushed); a conflict stops it with a message.
 
 `--repo URL --ref BRANCH` deploys another repository's branch, which is how a fork's work is tested
 before it lands:
@@ -210,7 +210,7 @@ before it lands:
 ```bash
 ./tools/deploy-switchless/deploy-switchless.sh redeploy \
     --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git \
-    --ref port/our-fixes
+    --ref port/wave12
 ```
 
 ## The model's variant: official or abliterated
@@ -413,7 +413,7 @@ Every setting is an environment variable, and the ones with a flag have one.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `REPO_REF` | `main` | the ref to deploy when the clone has no branch checked out (or the script cloned it) |
+| `REPO_REF` | `port/wave12` | the ref to deploy when the clone has no branch checked out (or the script cloned it) |
 | `REF` (`--ref`) | | a commit, branch or tag to deploy instead |
 | `PR` (`--pr`) | | a pull request's head to deploy instead |
 | `REPO_URL` (`--repo`) | this repo | the clone's origin |

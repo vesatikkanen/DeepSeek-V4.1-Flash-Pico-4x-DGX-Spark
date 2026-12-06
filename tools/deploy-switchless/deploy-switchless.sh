@@ -20,7 +20,7 @@
 #   ./deploy-switchless.sh --no-fixes restart   # serve without the switchable fixes (FIXES=0)
 #   ./deploy-switchless.sh crash                # why the engine last died: exit code, its last words, OOM
 #   ./deploy-switchless.sh redeploy             # a new version of the recipe: fetch, rebuild, restart
-#   ./deploy-switchless.sh redeploy --pr 2      # ... from a pull request's head (merged with main)
+#   ./deploy-switchless.sh redeploy --pr 2      # ... from a pull request's head (merged with port/wave12)
 #   ./deploy-switchless.sh redeploy --ref <sha> # ... from any commit, branch or tag
 #   ./deploy-switchless.sh redeploy --repo URL --ref <branch>  # ... from a fork's branch
 #   ./deploy-switchless.sh redeploy --no-vision  # ... without the image encoder (text only)
@@ -48,7 +48,7 @@
 # 8888 needs DSGB10_PROD=1, which follows the port unless you set it).
 #
 # By default this script deploys the repository it is in, at whatever that clone has checked out (or
-# REPO_REF, main, when it cloned the recipe itself). `--repo URL --ref BRANCH` deploys another
+# REPO_REF, port/wave12, when it cloned the recipe itself). `--repo URL --ref BRANCH` deploys another
 # repository's branch: the clone's origin becomes that repository, and the branch is merged with
 # REPO_REF first, so the build has both.
 #
@@ -144,17 +144,18 @@ if [ -r "$ENV_FILE" ]; then
 fi
 
 UPSTREAM_URL=https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git
-# What a plain run deploys: the repository the script is in, at REPO_REF (main). That is what a reader
-# of the repo expects, and it is what this script ships as.
+FORK_URL=https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git
+# What a plain run deploys: the fork's port/wave12 branch, which is the newest wave. That is what a
+# reader of the repo expects, and it is what this script ships as.
 #
 # `--repo URL --ref BRANCH` deploys another repository's branch: the clone's origin becomes that
 # repository, and the branch is merged with REPO_REF first, so the build has both. The merge is local:
 # nothing is pushed.
 #   ./deploy-switchless.sh redeploy --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git \
-#       --ref port/our-fixes
-REPO_URL=${REPO_URL:-$UPSTREAM_URL}                  # the clone's origin
+#       --ref port/wave12
+REPO_URL=${REPO_URL:-$FORK_URL}                      # the clone's origin
 PR_REPO_URL=${PR_REPO_URL:-$UPSTREAM_URL}            # where refs/pull/<n>/head lives (the base repo)
-REPO_REF=${REPO_REF:-main}
+REPO_REF=${REPO_REF:-port/wave12}
 REF=${REF:-}                                         # what to check out: pr:N, or a commit/branch/tag
 PR=${PR:-}                                           # the same as REF=pr:N (a pull request's head)
 SRC_SUB=ds41f-4xgx10-switchless                      # the recipe's directory inside the repo
@@ -807,23 +808,23 @@ netplan_write() {  # rank... -- netdev... -- ip...
 #   ./deploy-switchless.sh redeploy --pr 2          # the head of the base repository's PR 2
 #   ./deploy-switchless.sh redeploy --ref <sha>     # any commit, branch or tag
 #   REF=pr:2 ./deploy-switchless.sh deploy          # the same, for a full run
-# A pull request's head is merged with REPO_REF first (the PR may be behind main), so the build has
-# both the PR's changes and everything main has since. The merge is local: nothing is pushed.
+# A pull request's head is merged with REPO_REF first (the PR may be behind port/wave12), so the build
+# has both the PR's changes and everything port/wave12 has since. The merge is local: nothing is pushed.
 #
 # A fork is tested with --repo (or REPO_URL): the clone's origin becomes that repository, and a branch
 # or commit of it is deployed like any other ref. A pull request's head still comes from the base
 # repository (PR_REPO_URL), since that is where refs/pull/<n>/head lives.
 #   ./deploy-switchless.sh redeploy --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git \
-#       --ref port/our-fixes
+#       --ref port/wave12
 #
 # By default this script deploys the repository it is in, at whatever that clone has checked out (or
-# REPO_REF, main, when it cloned the recipe itself).
+# REPO_REF, port/wave12, when it cloned the recipe itself).
 REF=${REF:-}                                        # pr:N, or a commit/branch/tag; empty: REPO_REF
 PR=${PR:-}                                           # the same as REF=pr:N
 
 # The ref to check out, from REF/PR/REPO_REF. When the script is in the clone and nothing was
 # asked for explicitly, it is whatever that clone has checked out: the clone is the user's, and moving
-# its working tree off their branch to deploy main is not this script's business.
+# its working tree off their branch to deploy port/wave12 is not this script's business.
 target_ref() {
   if [ -n "$PR" ]; then printf 'pr:%s\n' "$PR"; return; fi
   if [ -n "$REF" ]; then printf '%s\n' "$REF"; return; fi
