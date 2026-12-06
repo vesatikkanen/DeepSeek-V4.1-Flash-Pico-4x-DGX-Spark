@@ -67,12 +67,15 @@
 #
 # TUNED=1 (the default) starts the engine and the front-end with the recipe's served settings, the ones
 # start.sh's max-speed profile lists: DSGB10_WIDE_SH, DSGB10_WIDE_AR=2, DSGB10_L2PF, DSGB10_PF_TUNE,
-# DSGB10_DRAFT_MAX=7 with DSGB10_DRAFT_DYN=3, DSGB10_REUSE_EXACT=1, DSGB10_HEADG=2, DSGB10_GSAMPLE=1
+# DSGB10_DRAFT_MAX=7 with DSGB10_DRAFT_DYN=2, DSGB10_REUSE_EXACT=1, DSGB10_HEADG=2, DSGB10_GSAMPLE=1
 # with DSGB10_GCOUPLE=0.8, DSGB10_GATE_SEP=1, the copy drafts (DSGB10_COPY=1 with COPY_ROWS=64,
-# COPY_ENTER=32, COPY_SHARED=0, COPY_SW=1, COPY_DELTA=1, COPY_LOG=1) and their exact solo bodies
+# COPY_ENTER=16, COPY_SHARED=0, COPY_SW=1, COPY_DELTA=1, COPY_LOG=1) and their exact solo bodies
 # (DSGB10_EXACT_SOLO=136, DSGB10_NORM_EXACT=1, DSGB10_WIDE_EXACT=95, DSGB10_WIDE_EXACT_MT=2), plus the
-# front-end's --prediction and --max-image-rows-in-flight 40000. Each one leaves the output identical
-# or the same distribution; together they are what the recipe's throughput figures were measured with.
+# front-end's --prediction, --max-image-rows-in-flight 40000, --top-p 1.0 and --thinking-reserve 8192.
+# Wave 12's profile is lossless: no RELAX_P, no MOE_PRUNE, Exact-FP8 wide decode with a BF16 wide gate,
+# and DSGB10_CERT=2 (the certified head's Gumbel-max path, which needs top_p 1.0 and top_k 0). Each
+# setting leaves the output identical or the same distribution; together they are what the recipe's
+# throughput figures were measured with.
 # Two of its served variables are left out: DSGB10_RING_DIRECT=3 and DSGB10_RING_RSBAL=1 are for the
 # ConnectX-7 hardware hairpin (networking/setup-nic-hairpin.sh), which this script does not configure;
 # HAIRPIN=1 adds them for a ring that has it. `--no-tuned` (TUNED=0) starts the service with the plain
@@ -1448,10 +1451,10 @@ phase_engram() {
 phase_gate() {
   load_fleet
   # The learned confidence gates: the same files at the same paths on all four boxes. start.sh's
-  # max-speed profile uses cfmlp_wave3.bin (the repo root), its lossless profile cfmlp_cml.bin
+  # max-speed profile uses cfmlp_wave12.bin (the repo root), its lossless profile cfmlp_cml.bin
   # (tools/stack4); serve_settings names whichever PROFILE asks for.
   local f rel r
-  for f in "$REPO/cfmlp_wave3.bin" "$SRC/tools/stack4/cfmlp_cml.bin"; do
+  for f in "$REPO/cfmlp_wave12.bin" "$SRC/tools/stack4/cfmlp_cml.bin"; do
     [ -f "$f" ] || die "no $f"
     rel=$FLEET_BASE/$(basename "$f")
     mkdir -p "$(dirname "$(local_path "$rel")")"
@@ -1526,17 +1529,19 @@ serve_settings() {
   eargs+=" --setenv DSGB10_BUDGET=1 --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=640"
   eargs+=" --setenv DSGB10_BATCH_PREFILL=1024,4 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   eargs+=" --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1"
-  eargs+=" --setenv DSGB10_CF_ALPHA=1.0 --setenv DSGB10_CERT=1"
+  eargs+=" --setenv DSGB10_CF_ALPHA=1.0 --setenv DSGB10_CERT=2 --setenv DSGB10_WIDE_MOE_BM=auto"
   eargs+=" --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2"
   eargs+=" --setenv DSGB10_PF_TUNE=hc,small,down"
   eargs+=" --setenv DSGB10_PF_DP=1 --setenv DSGB10_PF_SH=1 --setenv DSGB10_PF_RSB=16,8,8"
   eargs+=" --setenv DSGB10_DRAFT_MAX=7"
   eargs+=" --setenv DSGB10_REUSE_EXACT=1 --setenv DSGB10_HEADG=2 --setenv DSGB10_HEAD_GEMM=1"
   eargs+=" --setenv DSGB10_WIDE_PIPE=4 --setenv DSGB10_WIDE_ATTN_PIPE=2 --setenv DSGB10_WIDE_PIPE_BLOCKS=12"
+  eargs+=" --setenv DSGB10_WIDE_PIPE_MIN=32 --setenv DSGB10_WIDE_ATTN_PIPE_MIN=32"
   eargs+=" --setenv DSGB10_GSAMPLE=1 --setenv DSGB10_GCOUPLE=0.8 --setenv DSGB10_GATE_SEP=1"
-  eargs+=" --setenv DSGB10_DRAFT_FP4=111"
+  eargs+=" --setenv DSGB10_GCOUPLE_CF=0.835,-0.044 --setenv DSGB10_CF_TAIL=0.355,0.473"
+  eargs+=" --setenv DSGB10_DRAFT_FP4=79"
   eargs+=" --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_COPY_SHARED=0"
-  eargs+=" --setenv DSGB10_COPY_ENTER=32 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1"
+  eargs+=" --setenv DSGB10_COPY_ENTER=16 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1"
   eargs+=" --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95"
   eargs+=" --setenv DSGB10_WIDE_EXACT_MT=2"
   eargs+=" --setenv DSGB10_END_EARLY=1"
@@ -1545,8 +1550,9 @@ serve_settings() {
   [ "$HAIRPIN" = 1 ] && eargs+=" --setenv DSGB10_RING_DIRECT=3 --setenv DSGB10_RING_RSBAL=1"
   case $PROFILE in
     max-speed)
-      eargs+=" --setenv DSGB10_CF_MLP=$FLEET_BASE/cfmlp_wave3.bin"
-      eargs+=" --setenv DSGB10_WIDE_FP4=15 --setenv DSGB10_WIDE_THRESH=0.12"
+      eargs+=" --setenv DSGB10_CF_MLP=$FLEET_BASE/cfmlp_wave12.bin"
+      eargs+=" --setenv DSGB10_WIDE_FP4=0 --setenv DSGB10_WIDE_BF16RS=1 --setenv DSGB10_WIDE_WOA_FP8=1"
+      eargs+=" --setenv DSGB10_WIDE_THRESH=0.12"
       eargs+=" --setenv DSGB10_WIDE_COST=24,2.2,70,0.24"
       eargs+=" --setenv DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35"
       eargs+=" --setenv DSGB10_PF_ATTN32=3 --setenv DSGB10_PF_WOA_FP8=1"
@@ -1554,12 +1560,16 @@ serve_settings() {
       eargs+=" --setenv DSGB10_PF_MHC_PARTS=1 --setenv DSGB10_PF_MHC_R=16"
       eargs+=" --setenv DSGB10_PF_MOE_AT=10 --setenv DSGB10_PF_MOE_AT_BF16=1 --setenv DSGB10_PF_MOE_BF16RS=1"
       eargs+=" --setenv DSGB10_DEC_FP4=15 --setenv DSGB10_DEC_FP4_SKIP=2 --setenv DSGB10_DEC_GATE=1"
-      eargs+=" --setenv DSGB10_DRAFT_DYN=3"
-      eargs+=" --setenv DSGB10_RELAX_P=0.005 --setenv DSGB10_RELAX_THRESH=0.05"
-      eargs+=" --setenv DSGB10_RELAX_MAXT=0.25 --setenv DSGB10_RELAX_TGAP=1.8 --setenv DSGB10_RELAX_NOREP=2048"
-      eargs+=" --setenv DSGB10_THINK_EXACT=1"
-      eargs+=" --setenv DSGB10_MOE_PRUNE=0.14,4,1.0,1,0 --setenv DSGB10_MOE_PRUNE_WIDE=0.0,2,1"
-      eargs+=" --setenv DSGB10_OEA=1,24,9"
+      # Wave 12 drops every lossy knob (RELAX_P, MOE_PRUNE, MOE_PRUNE_WIDE) and the MXFP4 wide
+      # decode, and restores Exact-FP8 wide decode with a BF16 wide gate. That is what makes the
+      # certified head's Gumbel-max path (CERT=2) reachable and sound: it needs top_p 1.0 and
+      # top_k 0, which the front-end's --top-p 1.0 below supplies.
+      eargs+=" --setenv DSGB10_DRAFT_DYN=2"
+      eargs+=" --spec-gate ratio"
+      eargs+=" --spec-row-ms 15.39,18.55,21.76,24.63,27.67,30.54,33.44,36.33"
+      eargs+=" --setenv DSGB10_THINK_EXACT=3 --setenv DSGB10_THINK_OEA=2,24"
+      eargs+=" --setenv DSGB10_THINK_EXACT_WIDE_MAXR=0"
+      eargs+=" --setenv DSGB10_OEA=2,24,9"
       ;;
     lossless)
       eargs+=" --setenv DSGB10_CF_MLP=$FLEET_BASE/cfmlp_cml.bin"
@@ -1578,6 +1588,11 @@ serve_settings() {
   # --prediction lets a request's `prediction` field reach the engine as drafts (copy drafts use it);
   # --max-image-rows-in-flight 40000 is the served cap: one full image request at a time.
   [ "$TUNED" = 1 ] && fargs+=" --prediction --max-image-rows-in-flight 40000"
+  # Wave 12: top_p 1.0 and top_k 0 are what the certified head's Gumbel-max path (CERT=2) requires:
+  # the Cauchy-Schwarz bound covers the untruncated Gumbel-max, not a nucleus or top-k truncation.
+  # --thinking-reserve wraps a Phase 1 that hits Length inside ` thinking` up into an answer instead of
+  # returning an empty reply.
+  [ "$TUNED" = 1 ] && fargs+=" --top-p 1.0 --thinking-reserve 8192 --thinking-reserve-min 2048"
   # The encoder's address: this script runs the encoder itself (vision_start), so it names it here.
   [ "$VISION" = 1 ] && fargs+=" --vision-addr 127.0.0.1:$VISION_PORT"
   # The session table's limits (docs/engine.md): 16M ids is about 1 GiB at full, and holds ~160

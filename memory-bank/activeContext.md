@@ -1,6 +1,46 @@
 # Active Context
 
-## Upstream port: bonellisystems Wave 12/13 (analysed 2026-12-06, nothing implemented)
+## Upstream port: bonellisystems Wave 12/13 — IN PROGRESS on `port/wave12`
+
+Branch `port/wave12` is `bonelli/main` (Wave 12) with our 31 commits rebased on top, plus two
+preparatory commits that had to land first.
+
+**Done:**
+
+1. `protocol: move the image-cache flags above upstream's Wave 12 bits` — `FLAG_IMAGE_CACHE`
+   64→256, `FLAG_DURABLE_IMAGE_CACHE` 128→512, and the engine's `image_prefix::kFlagCache` /
+   `kFlagDurable` with them. Upstream's `FLAG_LOOP`/`kFlagLoop` keep bit 64. Documented in
+   `docs/protocol.md`.
+2. `gumbel: one noise definition for the sampler, the drafter and the certified head` — the
+   definition now lives in `engine/model/gumbel_rng.h` (no CUDA dependency, so the host test
+   compiles it). `sample.cu`, `dspark.cu` and the certified head all use it. Adopted upstream's
+   formula (`unit_f32` 23-bit, `gumbel_noise` via `log1p`); `sample_rng.h` is gone. Verified in
+   Python float32 emulation: 2^23 bins open, exactly 1 legacy closed bin, adversarial hashes
+   finite, full vocabulary finite.
+3. The rebase itself: 33 commits replayed, 9 conflict sites resolved (CMakeLists, sample.cu,
+   server.rs ×4, encoding.rs ×2, main.rs, protocol.rs, dspark.cu, start.sh ×2, serve.cpp).
+4. `frontend: keep the loop branch and the merged test arms after the rebase` — restored the
+   `loop_mode` branch in `finish_session`, carried `loop_mode`/`requested_model` through
+   `Prepared::continued`, filled `plan_fresh`'s new `Session` fields, and made the fuzz test's
+   match exhaustive.
+5. `deploy-switchless.sh` moved to the Wave 12 profile: `CERT=2`, `WIDE_MOE_BM=auto`,
+   `WIDE_FP4=0`/`WIDE_BF16RS=1`/`WIDE_WOA_FP8=1`, `WIDE_PIPE_MIN`/`WIDE_ATTN_PIPE_MIN=32`,
+   `GCOUPLE_CF`/`CF_TAIL`, `DRAFT_FP4=79`, `COPY_ENTER=16`, `DRAFT_DYN=2`, `--spec-gate ratio`
+   with the 8-value `--spec-row-ms`, `THINK_EXACT=3`/`THINK_OEA=2,24`/`THINK_EXACT_WIDE_MAXR=0`,
+   `OEA=2,24,9`, `cfmlp_wave12.bin`, and the front-end's `--top-p 1.0 --thinking-reserve 8192
+   --thinking-reserve-min 2048`. RELAX_P / MOE_PRUNE / MOE_PRUNE_WIDE are gone.
+
+**Verification so far:** the frontend compiles to exactly the 17 pre-existing Unix-only errors
+(`std::os::unix`, `UnixStream`, `Permissions::from_mode`, `Metadata::uid`/`mode`,
+`FileType::is_socket`) — no new errors, and `--all-targets` adds only the same class in test code.
+`deploy-switchless.sh` passes `bash -n`. The engine has **not** been compiled: this box has no
+`nvcc` and no working MSVC toolset.
+
+**Not done yet:** build the engine on the ring, run `cargo test` on Linux, run
+`wave12_invariants_test` / `loop_parity_test` / `sample_rng_test`, and benchmark. Wave 13 is not
+merged.
+
+## Current focus
 
 `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` has moved past our merge base
 `c870ce4` (the Wave 11 release):
