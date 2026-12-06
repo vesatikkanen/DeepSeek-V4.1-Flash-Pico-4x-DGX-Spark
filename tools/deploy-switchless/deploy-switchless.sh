@@ -1968,6 +1968,10 @@ redeploy() {
     log "rebuilding"
     phase_build
   fi
+  # The gate files are part of the recipe too: a redeploy that skips them leaves the engine without
+  # its confidence MLP and rank 0 dies at start ("spec: DSGB10_CF_MLP=...: 0 words, not 1384").
+  # They are a few KiB, so copy them every time.
+  phase_gate
   log "restarting the service"
   # Checked before the stop: a failure here must not leave the service down.
   need_model_files
