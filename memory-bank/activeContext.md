@@ -40,6 +40,29 @@ preparatory commits that had to land first.
 `wave12_invariants_test` / `loop_parity_test` / `sample_rng_test`, and benchmark. Wave 13 is not
 merged.
 
+### How to test and roll back (pushed 2026-12-06)
+
+`port/wave12` is pushed to `origin`. The deploy script's `--repo`/`--ref` path is the supported
+way to run it, and it is safe because `origin/main` (`c870ce4`, Wave 11) is an ancestor of
+`port/wave12`, so the script's "merge REPO_REF into the ref" step is a no-op.
+
+- New: `./deploy-switchless.sh redeploy --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git --ref port/wave12`
+- Current: `./deploy-switchless.sh redeploy --repo https://github.com/vesatikkanen/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git --ref port/our-fixes`
+
+Both are idempotent and both rebuild + restart. `need_engine_flags` refuses to start a binary
+that predates a flag the script passes, so a stale build fails loudly instead of silently.
+
+**Rollback caveat:** the two branches are not ancestors of each other, so switching back is a
+checkout of the other branch, not a revert. The engine's session store and the front-end's
+session table are on disk (`--session-gib`, `--table-sessions`); a downgrade after a Wave 12 run
+should be treated as a cold start. If a downgrade misbehaves, `./deploy-switchless.sh stop`,
+remove the service's session/keep files, then `start`.
+
+**Not reversible in place:** the flag-bit move (image cache 64/128 → 256/512) and the Gumbel
+formula change are both wire/behaviour changes. A Wave 11 front-end talking to a Wave 12 engine
+(or the reverse) will misread the image-cache bits, so always redeploy both sides together —
+which `redeploy` does.
+
 ## Current focus
 
 `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` has moved past our merge base
