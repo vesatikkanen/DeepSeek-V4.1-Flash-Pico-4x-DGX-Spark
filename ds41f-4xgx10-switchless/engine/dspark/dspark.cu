@@ -9,6 +9,7 @@
 #include "attn/attn_common.cuh"
 #include "attn/launch.h"
 #include "common/check.h"
+#include "model/gumbel_rng.h"
 #include "weights/loader.h"
 
 namespace dspark {
@@ -49,20 +50,13 @@ const __nv_bfloat16* bf(const uint16_t* p) { return reinterpret_cast<const __nv_
 
 __device__ __forceinline__ bool better(float v, int id, float bv, int bid) { return v > bv || (v == bv && id < bid); }
 
-// couple: the sampler's noise (model/sample.cu: mix64, unit and the two constants must stay the same there and here)
-__device__ __forceinline__ uint64_t nz_mix64(uint64_t x) {
-  x ^= x >> 31;
-  x *= 0xBF58476D1CE4E5B9ull;
-  x ^= x >> 29;
-  x *= 0x94D049BB133111EBull;
-  x ^= x >> 32;
-  return x;
-}
+// couple: the sampler's noise. The definition is model/gumbel_rng.h's, shared with k_sample and the
+// certified head: a draft must see exactly the noise the row that verifies it will draw.
+using model::ops::gumbel_noise;
+using model::ops::mix64;
 __device__ __forceinline__ float nz_gumbel(uint64_t seed, int pos, int id) {
-  const uint64_t base = nz_mix64(seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
-  const uint64_t h = nz_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull);
-  const float v = fminf(((float)(h >> 32) + 0.5f) * (1.0f / 4294967296.0f), 0.99999994f);
-  return -logf(-log1pf(-v));
+  const uint64_t base = mix64(seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
+  return gumbel_noise(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
 }
 
 // ---- kernels ------------------------------------------------------------------------------------------------

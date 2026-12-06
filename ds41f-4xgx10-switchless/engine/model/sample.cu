@@ -10,7 +10,7 @@
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
 #include "model/ops.h"
-#include "model/sample_rng.h"
+#include "model/gumbel_rng.h"
 #include "model/spec_batch.h"
 
 namespace model::ops {
@@ -46,8 +46,10 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 
-using model::ops::mix64;
+// The Gumbel noise is model/gumbel_rng.h's, shared with the draft module's coupled noise and the
+// certified head: the certified head's bound is only sound if it prunes with the sampler's noise.
 using model::ops::gumbel_noise;
+using model::ops::mix64;
 __device__ __forceinline__ float unit(uint64_t h) { return model::ops::unit_f32(h); }
 
 __device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
