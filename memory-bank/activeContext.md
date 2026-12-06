@@ -96,6 +96,12 @@ at once (`spec: DSGB10_CF_MLP=...: 0 words, not 1384`, rc 134, restart loop). `r
 copies the gate files (`phase_gate`) before it stops the service. If a box is already in that
 state, `./deploy-switchless.sh --phase gate` fixes it without a rebuild.
 
+**Verified on the ring 2026-12-06:** `port/wave12` at `4899f6e` builds clean (engine + front-end),
+`redeploy` copies `cfmlp_wave12.bin` to all four boxes, and the service comes up serving with
+`0 restarts` and `/health` 200. Note the clone must be *on* `port/wave12` first: a stale
+`deploy-port-*` checkout makes `git pull` fail (no upstream) and silently serves the old profile
+and the old gate file (`cfmlp_wave3.bin`).
+
 **Not reversible in place:** the flag-bit move (image cache 64/128 → 256/512) and the Gumbel
 formula change are both wire/behaviour changes. A Wave 11 front-end talking to a Wave 12 engine
 (or the reverse) will misread the image-cache bits, so always redeploy both sides together —
