@@ -40,6 +40,36 @@ preparatory commits that had to land first.
 `wave12_invariants_test` / `loop_parity_test` / `sample_rng_test`, and benchmark. Wave 13 is not
 merged.
 
+### Wave 13 — analysed, not ported (2026-12-06)
+
+`bonelli/wave13` = `4bd46d4` = `bonelli/main` + 2 commits. It is the latest upstream state and
+it is **not** in `port/wave12`.
+
+- `5dca70f` — `configure-time-sync.sh` (GB10 EC clock fix: chrony + RTC blacklist) and a
+  `STA_UNSYNC` check in `status.sh`. Host/ops only, no engine code.
+- `4bd46d4` — the kernel wave: vectorised `act_quant` + `e4m3x4_hw` hardware e4m3 pack,
+  MXFP4 V2b (2-stage BK=128 SMEM, 2 CTAs/SM), R4-2CTA mHC (`hc_boundary_r4_smem`,
+  `DSGB10_PF_MHC_R4` default 1 for rows >= 345), V3 attn32 (4x collaborative FP8/NVFP4 Q
+  quant, dg-split fused softmax), FP8 L2 swizzle in `gemm_fp8` (`group_rows` sweep),
+  `skip_x_out` DRAM-write elision, and `tools/cubit_sass_opt.py`.
+
+Merge surface: **zero** files in common with our branch, so a rebase onto `bonelli/wave13`
+would be clean.
+
+Caveats recorded before adopting it:
+
+- It is a **different tuning point**, not a superset. `results/wave13_standard_bench.md` is a
+  **single-GPU** run (1x GB10, 115.87 GiB, 96u goodput 1496.36 tok/s), so it is not comparable
+  to the 4-node Wave 12 report. It needs its own ring benchmark.
+- `tools/cubit_sass_opt.py` is **not wired into any build**. It needs `CUBIT_BIN`
+  (default `~/w13/cubit/target/release/cubit`) and `CUBIT_SM121_TABLE`
+  (`~/w13/cubit/tables/sm121a.json.gz`), is invoked manually, and falls back to stock ptxas on
+  failure. `engine/CMakeLists.txt` still emits plain `-gencode arch=compute_121a,code=sm_121a`.
+- `DSGB10_PF_MHC_R4` defaults to **1**, and the R4 path is taken before the `DSGB10_PF_MHC_R`
+  branch, so for `rows >= 345` with `norm_w` it overrides our `PF_MHC_R=16`. It is skipped when
+  `hc_boundary_tuning` has set `g_hc_rows` (only the bench does that).
+- `configure-time-sync.sh` is a root host script, not part of the engine or the deploy script.
+
 ### How to test and roll back (pushed 2026-12-06)
 
 `port/wave12` is pushed to `origin`. The deploy script's `--repo`/`--ref` path is the supported
@@ -139,8 +169,15 @@ and test on the ring.
 
 ## Current focus
 
-**Vision prefix caching is not happening: every image request is cold.** (Paused while the
-upstream Wave 12/13 port above is analysed; nothing implemented yet.)
+**Wave 12 is ported and pushed; Wave 13 is the open decision.** The vision prefix-caching task
+below is still paused.
+
+Wave 13 is a clean merge (zero shared files) but is a *different tuning point*, not a superset,
+and its only benchmark is a single-GPU run. Recommended: benchmark `port/wave12` on the ring
+first, then decide whether to open `port/wave13` on top of it. If it is adopted, the R4 mHC
+default and the un-wired `cubit_sass_opt.py` are the two things to settle before deploying.
+
+### Vision prefix caching is not happening: every image request is cold. (paused)
 
 Observed (user-provided engine log):
 
