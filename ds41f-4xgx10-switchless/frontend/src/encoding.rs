@@ -1908,7 +1908,7 @@ impl StreamParser {
                                 self.phase = Phase::ExpectCall;
                                 continue;
                             }
-                            self.fail(out);
+                            self.fail("malformed tool-call protocol");
                             continue;
                         }
                         let Some((pname, flag, value)) = match_param_lenient(&self.buf[self.pos..p]) else {
@@ -2205,6 +2205,9 @@ mod tests {
                     Delta::Reasoning(s) => r.push_str(&s),
                     Delta::Content(s) => c.push_str(&s),
                     Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                    // The fuzz corpus never enables --stream-tool-args, so these cannot occur; the
+                    // arms exist because the enum is exhaustive.
+                    Delta::ToolCallStart(..) | Delta::ToolArgs(..) => {}
                 }
             }
             (r, c, calls)

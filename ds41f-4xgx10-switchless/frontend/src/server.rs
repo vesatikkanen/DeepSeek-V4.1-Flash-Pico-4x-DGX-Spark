@@ -539,6 +539,8 @@ impl Prepared {
             stop_ids: self.stop_ids.clone(),
             ignore_eos: self.ignore_eos,
             images: Vec::new(),
+            loop_mode: self.loop_mode,
+            requested_model: self.requested_model.clone(),
             rows_held: None,
             prediction: self.prediction.clone(),
         }
@@ -1645,7 +1647,12 @@ impl Gen {
     /// that ends early (a stall, a loop, a client that went away) leaves the engine's state sound, so
     /// the session keeps what it processed and the next turn reuses it instead of starting cold.
     fn finish_session(&self) {
-        if self.img_sigs.is_empty() {
+        if self.loop_mode {
+            // A loop request runs in an isolated fresh session with no prefix reuse, so there is
+            // nothing to keep: drop the table entry and release the engine's state.
+            self.app.sessions.lock().unwrap().abandon(self.session_id);
+            self.app.engine.release(self.session_id);
+        } else if self.img_sigs.is_empty() {
             let released = self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids[..self.kept], &self.app.tok);
             self.app.release_sessions(released);
         } else {

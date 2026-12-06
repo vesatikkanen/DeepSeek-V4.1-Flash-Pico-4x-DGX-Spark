@@ -359,7 +359,8 @@ impl SessionTable {
         let clock = self.clock;
         self.sessions.insert(sid, Session {
             text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, prompt_ids_len: 0,
-            img_sigs: Vec::new(), busy: true, last_used: clock, t_used: unix_now(),
+            img_sigs: Vec::new(), busy: true, pending: false, dependents: 0, retired: false,
+            last_used: clock, t_used: unix_now(),
         });
         let released = self.evict(sid);
         (Plan { session_id: sid, base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 }, released)
