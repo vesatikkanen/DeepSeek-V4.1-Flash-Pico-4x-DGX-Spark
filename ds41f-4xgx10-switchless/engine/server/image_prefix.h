@@ -7,8 +7,11 @@
 
 namespace srv::image_prefix {
 
-constexpr uint32_t kFlagCache = 64;  // matches frontend/src/protocol.rs FLAG_IMAGE_CACHE
-constexpr uint32_t kFlagDurable = 128;  // explicit ordinary frontend disk opt-in
+// Bits 64 and 128 belong to upstream's Wave 12 (kFlagLoop = 64, and 128 is reserved beside it), so
+// the image-cache opt-ins live above them. These must match frontend/src/protocol.rs
+// FLAG_IMAGE_CACHE / FLAG_DURABLE_IMAGE_CACHE: the wire format is shared by both sides.
+constexpr uint32_t kFlagCache = 256;    // matches frontend/src/protocol.rs FLAG_IMAGE_CACHE
+constexpr uint32_t kFlagDurable = 512;  // explicit ordinary frontend disk opt-in
 constexpr size_t kMaxEntries = 4;
 constexpr size_t kMaxRowBytes = 128u << 20;
 constexpr double kIdleSeconds = 300;
