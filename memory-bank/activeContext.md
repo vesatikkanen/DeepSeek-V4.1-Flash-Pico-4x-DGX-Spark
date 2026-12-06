@@ -90,6 +90,12 @@ session table are on disk (`--session-gib`, `--table-sessions`); a downgrade aft
 should be treated as a cold start. If a downgrade misbehaves, `./deploy-switchless.sh stop`,
 remove the service's session/keep files, then `start`.
 
+**Fixed 2026-12-06:** `redeploy` rebuilt and restarted but never ran the gate phase, so a clone
+whose `ds41deploy/` had no `cfmlp_wave12.bin` started rank 0 without its confidence MLP and died
+at once (`spec: DSGB10_CF_MLP=...: 0 words, not 1384`, rc 134, restart loop). `redeploy` now
+copies the gate files (`phase_gate`) before it stops the service. If a box is already in that
+state, `./deploy-switchless.sh --phase gate` fixes it without a rebuild.
+
 **Not reversible in place:** the flag-bit move (image cache 64/128 → 256/512) and the Gumbel
 formula change are both wire/behaviour changes. A Wave 11 front-end talking to a Wave 12 engine
 (or the reverse) will misread the image-cache bits, so always redeploy both sides together —
