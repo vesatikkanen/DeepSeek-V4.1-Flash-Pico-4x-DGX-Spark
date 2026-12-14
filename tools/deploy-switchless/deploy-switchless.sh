@@ -1289,8 +1289,23 @@ variant_switch() {
   fleet_set_weights_variant
 }
 
+# The shards the index names that are not in the checkpoint directory, one per line. An interrupted
+# download leaves the index and the earlier shards in place, so the index alone is not completeness.
+ckpt_missing_shards() {
+  [ -f "$CKPT/model.safetensors.index.json" ] || return 0
+  python3 - "$CKPT" << 'PY'
+import json, os, sys
+d = sys.argv[1]
+with open(os.path.join(d, "model.safetensors.index.json")) as f:
+    shards = sorted(set(json.load(f)["weight_map"].values()))
+for s in shards:
+    if not os.path.isfile(os.path.join(d, s)):
+        print(s)
+PY
+}
+
 phase_checkpoint() {
-  local f have=1
+  local f have=1 missing
   # inference/config.json is not optional: make_hashmap_stdlib.py reads the Engram geometry from it
   # (engram_layer_ids, engram_num_embeddings, engram_max_ngram_size, engram_n_heads, the vocab sizes),
   # so --phase engram cannot run without it. The encoder's vision.py and image_processor.py are the
@@ -1298,6 +1313,13 @@ phase_checkpoint() {
   for f in model.safetensors.index.json tokenizer.json inference/config.json; do
     [ -f "$CKPT/$f" ] || have=0
   done
+  if [ "$have" = 1 ]; then
+    missing=$(ckpt_missing_shards) || die "could not read $CKPT/model.safetensors.index.json"
+    if [ -n "$missing" ]; then
+      warn "$CKPT is missing $(printf '%s\n' "$missing" | wc -l) shard(s) the index names: $(printf '%s ' $missing)"
+      have=0
+    fi
+  fi
   if [ "$have" = 1 ]; then
     local n
     n=$(find "$CKPT" -maxdepth 1 -name 'model-*-of-*.safetensors' | wc -l)
@@ -1339,6 +1361,8 @@ phase_checkpoint() {
     "${inc[@]}" ||
     die "the checkpoint download failed"
   [ -f "$CKPT/model.safetensors.index.json" ] || die "$CKPT: no model.safetensors.index.json"
+  missing=$(ckpt_missing_shards) || die "could not read $CKPT/model.safetensors.index.json"
+  [ -z "$missing" ] || die "$CKPT: the download did not fetch: $(printf '%s ' $missing)"
   [ -f "$CKPT/tokenizer.json" ] || die "$CKPT: no tokenizer.json"
   [ -f "$CKPT/inference/config.json" ] ||
     die "$CKPT: no inference/config.json (--phase engram reads the Engram geometry from it)"
@@ -2294,7 +2318,7 @@ main() {
     # an earlier commit would otherwise serve a binary that predates the flags this script passes.
     if [ "$p" = checkpoint ] && [ ${#ONLY[@]} -eq 0 ] && [ "$FORCE" = 0 ] &&
       { [ ! -f "$CKPT/model.safetensors.index.json" ] || [ ! -f "$CKPT/tokenizer.json" ] ||
-        [ ! -f "$CKPT/inference/config.json" ]; }; then
+        [ ! -f "$CKPT/inference/config.json" ] || [ -n "$(ckpt_missing_shards)" ]; }; then
       log "checkpoint: the selected $MODEL_RELEASE checkpoint is incomplete; checking it"
     elif [ "$p" != serve ] && [ ${#ONLY[@]} -eq 0 ] && [ -f "$STATE/$p.done" ] && [ "$FORCE" = 0 ]; then
       if [ "$p" = build ] && [ "$(binary_commit || true)" != "$(git -C "$REPO" rev-parse HEAD 2> /dev/null || true)" ]; then
