@@ -29,3 +29,7 @@
 - Verified shell syntax, release/path mapping, generator syntax, and whitespace. The Windows Rust
   check remains blocked only by existing Unix-specific APIs; run the Rust tests and validate the
   shared Wave 12 confidence gate on the Linux/GPU ring before production use.
+- 2026-12-14 ring run: `dsw_convert --plan` aborted (`index names 96085 tensors, shards hold 96079`)
+  because the 1214 download was missing `model-00048-of-00048.safetensors` (101.5 GB, holds
+  `layers.14.engram.*`). The checkpoint phase now checks every shard the index names and resumes
+  the download when any is missing.
