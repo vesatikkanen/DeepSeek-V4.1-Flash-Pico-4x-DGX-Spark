@@ -323,13 +323,49 @@ impl Tokenizer {
         out
     }
 
+    /// Encode a prompt whose control-token spans are known (encoding.py `tokenize_prompt`): each span
+    /// is emitted as its control token, and the gaps between spans are encoded as ordinary text, so a
+    /// special-token spelling in user text or a tool result stays text.
+    ///
+    /// `spans` must be sorted, non-overlapping and on char boundaries; `Prompt` guarantees that.
+    pub fn encode_spans(&self, text: &str, spans: &[(usize, usize)]) -> Result<Vec<u32>, String> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 16);
+        let mut cache = Cache::default();
+        let mut cursor = 0usize;
+        for &(start, end) in spans {
+            if start < cursor || end < start || end > text.len() {
+                return Err(format!("control-token span {start}..{end} is out of order or out of range"));
+            }
+            if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                return Err(format!("control-token span {start}..{end} is not on a character boundary"));
+            }
+            if start > cursor {
+                self.encode_ordinary_with(&text[cursor..start], &mut cache, &mut out);
+            }
+            let token = &text[start..end];
+            match self.token_id(token) {
+                Some(id) => out.push(id),
+                None => return Err(format!("the tokenizer does not define the control token {token:?}")),
+            }
+            cursor = end;
+        }
+        if cursor < text.len() {
+            self.encode_ordinary_with(&text[cursor..], &mut cache, &mut out);
+        }
+        Ok(out)
+    }
+
+    fn encode_ordinary_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+    }
+
     /// Encode with a caller-owned cache, appending to `out`.
     pub fn encode_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
         // Two passes over added tokens, then pre-tokenise and BPE what is left.
         let out_cell = std::cell::RefCell::new(out);
         let mut plain = |seg: &str| {
             let mut emit = |t: &str| {
-                pretokenize(t, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, &mut out_cell.borrow_mut()));
+                self.encode_ordinary_with(t, cache, &mut out_cell.borrow_mut());
             };
             self.added_norm.split(seg, &mut emit, &mut |id| out_cell.borrow_mut().push(id));
         };
@@ -577,6 +613,48 @@ impl StreamDecoder {
                                 self.pending.clear();
                             }
                             return;
+                        }
+                    }
+
+                    #[cfg(test)]
+                    mod tests {
+                        use super::*;
+
+                        fn tokenizer_with_control_token() -> Tokenizer {
+                            let mut vocab = serde_json::Map::new();
+                            for (id, ch) in bytes_to_unicode().into_iter().enumerate() {
+                                vocab.insert(ch.to_string(), serde_json::json!(id));
+                            }
+                            let text = serde_json::json!({
+                                "added_tokens": [{
+                                    "id": 256,
+                                    "content": "<|control|>",
+                                    "special": true,
+                                    "normalized": false
+                                }],
+                                "model": {
+                                    "type": "BPE",
+                                    "vocab": vocab,
+                                    "merges": []
+                                }
+                            });
+                            Tokenizer::from_json(&text.to_string()).unwrap()
+                        }
+
+                        #[test]
+                        fn encode_spans_keeps_unmarked_control_spellings_literal() {
+                            let tok = tokenizer_with_control_token();
+                            let text = "before<|control|>after";
+                            let ordinary = tok.encode(text);
+                            assert!(ordinary.contains(&256));
+
+                            let literal = tok.encode_spans(text, &[]).unwrap();
+                            assert!(!literal.contains(&256));
+
+                            let start = text.find("<|control|>").unwrap();
+                            let control = tok.encode_spans(text, &[(start, start + "<|control|>".len())]).unwrap();
+                            assert_eq!(control.iter().filter(|&&id| id == 256).count(), 1);
+                            assert_eq!(tok.decode(&control), text);
                         }
                     }
                 }

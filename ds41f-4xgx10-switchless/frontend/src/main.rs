@@ -17,7 +17,8 @@ fn usage() -> ! {
       --effort N                reasoning effort budget when a request names none: 75
       --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
                                 or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+                                kept across a turn's tool calls), or 1214 (the same format with
+                                publisher-defined control-token boundaries)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -453,17 +454,25 @@ fn enccheck(args: &[String]) {
                 let got = encode_messages(&msgs, &o);
                 match (got, c.get("prompt")) {
                     (Ok((p, imgs)), Some(Value::String(want))) => {
-                        if &p != want {
-                            let k = p.chars().zip(want.chars()).position(|(a, b)| a != b).unwrap_or(p.len().min(want.len()));
+                        if &p.text != want {
+                            let k = p.text.chars().zip(want.chars()).position(|(a, b)| a != b).unwrap_or(p.text.len().min(want.len()));
                             let at = |s: &str| s.chars().skip(k.saturating_sub(20)).take(60).collect::<String>();
-                            report(&name, format!("prompt differs at char {k}:\n  want {:?}\n  got  {:?}", at(want), at(&p)));
+                            report(&name, format!("prompt differs at char {k}:\n  want {:?}\n  got  {:?}", at(want), at(&p.text)));
                         } else if Value::Array(imgs) != c["images"] {
                             report(&name, "image records differ".into());
+                        } else if let Some(want_spans) = c.get("spans").and_then(Value::as_array) {
+                            let want_spans: Vec<(usize, usize)> = want_spans
+                                .iter()
+                                .map(|s| (s[0].as_u64().unwrap() as usize, s[1].as_u64().unwrap() as usize))
+                                .collect();
+                            if p.spans != want_spans {
+                                report(&name, format!("control-token spans differ: want {want_spans:?}, got {:?}", p.spans));
+                            }
                         }
                     }
                     (Err(e), Some(Value::String(_))) => report(&name, format!("port raised {e:?}, encoding.py did not")),
                     (Ok((p, _)), None) => {
-                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.chars().take(80).collect::<String>()))
+                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.text.chars().take(80).collect::<String>()))
                     }
                     _ => {}
                 }

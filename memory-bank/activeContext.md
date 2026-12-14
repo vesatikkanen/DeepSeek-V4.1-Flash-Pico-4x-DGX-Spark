@@ -244,3 +244,25 @@ keep the image session alive between turns, without weakening the collision-free
 ## Next step
 
 Step 1: read the exact gate conditions and the deploy flags, and record which one fails.
+
+## Newer active task: DeepSeek-V4.1-Flash-1214 release support
+
+The current work is on branch `feat/model-1214`; this section supersedes the older "Current focus"
+heading above. The paused image-prefix-caching investigation remains separate and unchanged.
+
+**Status:** implementation and local checks complete; runtime testing on the Linux/GPU ring remains.
+
+1. Added 1214 prompt control-token spans and span-aware tokenization. Unmarked token spellings in user
+   and tool text are encoded as ordinary text; assistant grounding markers and generated image
+   placeholders retain their control-token IDs. 1017 continues using its original tokenization.
+2. Added `MODEL_RELEASE=1017|1214` selection to the switchless deployment. Checkpoints, tokenizers,
+   and rank weights have separate paths; 1017 abliterated weights remain supported and are rejected
+   with 1214. Deploy and start select the matching model ID and chat encoding.
+3. Updated the case generator to include reference spans for 1214 and added focused span tests.
+4. The current Wave 12 confidence-gate calibration is reused for 1214 but has not been validated; the
+   deployment warns about this before serving.
+
+**Validation:** deployment script syntax, release/path selection, Python generator syntax, and
+whitespace checks pass. `cargo check --tests` reports only the repository's existing Unix-only API
+errors on Windows (17 library errors plus 3 test-only errors); no new Rust type errors were reported.
+The tests still need to run on Linux, and the 1214 gate behavior needs ring validation.

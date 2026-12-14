@@ -73,6 +73,20 @@ cp fleet.conf.example fleet.conf
 Edit `fleet.conf` with your 4 hostnames, SSH targets (`RANK1_SSH`..`RANK3_SSH`), and ring IPs (`10.20.x.y`).  
 Edit `.env` to pick your profile (`PROFILE=max-speed` or `PROFILE=lossless`) and checkpoint variant (`MODEL_VARIANT=official` or `abliterated`).
 
+### Select a publisher release with the switchless deploy script
+
+The `start.sh` / `prepare-weights.sh` flow above remains the 1017 setup. To keep both releases on disk
+and select either through the resumable switchless deployment, use:
+
+```bash
+MODEL_RELEASE=1214 ./tools/deploy-switchless/deploy-switchless.sh deploy
+MODEL_RELEASE=1017 ./tools/deploy-switchless/deploy-switchless.sh --phase weights --phase serve
+```
+
+The deploy script stores checkpoints and converted weights separately and selects each release's chat
+encoding automatically. The 1017 Keys abliterated overlay remains 1017-only. Its existing Wave 12
+confidence-gate calibration is reused for 1214 but has not been validated on that release.
+
 ### 2. Build Engine, Front End & Hairpin Tagger
 
 ```bash

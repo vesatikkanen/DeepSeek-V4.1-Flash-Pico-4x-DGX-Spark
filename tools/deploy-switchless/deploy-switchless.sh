@@ -14,9 +14,12 @@
 #   ./deploy-switchless.sh start|stop|restart   # the service
 #   ./deploy-switchless.sh status|logs          # what it is doing, its last log lines
 #   ./deploy-switchless.sh key                  # the API key, as an Authorization header
-#   ./deploy-switchless.sh variant              # which model variant is on disk, and which this run serves
+#   ./deploy-switchless.sh variant              # which release/variant is on disk, and which this run serves
 #   ./deploy-switchless.sh use abliterated      # serve the abliterated model with every fix on
 #   ./deploy-switchless.sh use official         # ... and back to the official (normal) model
+#   MODEL_RELEASE=1214 ./deploy-switchless.sh deploy  # download and serve 1214, keeping 1017 on disk
+#   ./deploy-switchless.sh --release 1017 --phase weights --phase serve  # switch back to 1017
+#   ./deploy-switchless.sh --release 1214 deploy      # select a release for one invocation
 #   ./deploy-switchless.sh --no-fixes restart   # serve without the switchable fixes (FIXES=0)
 #   ./deploy-switchless.sh crash                # why the engine last died: exit code, its last words, OOM
 #   ./deploy-switchless.sh redeploy             # a new version of the recipe: fetch, rebuild, restart
@@ -34,6 +37,10 @@
 # Every phase is idempotent: one that finished is skipped, and serve leaves a service that already
 # serves with these settings alone. So `deploy` is safe to repeat, and `start` is the same as
 # `--phase serve`.
+#
+# MODEL_RELEASE defaults to 1017; 1214 uses separate checkpoint, tokenizer and rank-weight paths.
+# The 1017 Keys overlay remains available only with MODEL_RELEASE=1017. 1214 currently reuses the
+# repository's Wave 12 confidence-gate calibration, which has not been validated against 1214.
 #
 # Settings come from the environment (the block below), and from a .env beside this script (or at
 # ENV_FILE) for the ones a ring wants to keep: KEY=VALUE lines, the environment winning over the file.
@@ -81,15 +88,18 @@
 # HAIRPIN=1 adds them for a ring that has it. `--no-tuned` (TUNED=0) starts the service with the plain
 # arguments instead.
 #
-# MODEL_VARIANT picks the model's weights: `official` (the checkpoint as deepseek-ai ships it) or
-# `abliterated` (the same checkpoint with the wo_b attention-output tensors of layers 10-35 replaced by
-# drowzeys' "Keys" overlay, which removes the refusal behaviour). The overlay is one file plus an index
-# that redirects those tensors to it; the converter reads a directory of symlinks to the official
-# shards, so the variant costs no extra disk beyond the overlay. The two variants are different bytes,
-# so each gets its own weight files (rank<r>.dsw and rank<r>-abliterated.dsw) and switching re-cuts
-# them: `use abliterated` (the same as `--abliterated --phase weights --phase serve`), and `use official`
-# to go back; a variant whose files are already cut is not cut again, so switching back is a restart.
-# `variant` says which is on disk. The Engram shards, the hash map and the gate are the same for both.
+# MODEL_RELEASE picks the publisher checkpoint: `1017` or `1214`. Each has its own checkpoint
+# directory, tokenizer file and weight files, so both can remain on disk. MODEL_VARIANT picks
+# `official` or, for 1017 only, `abliterated` (the same checkpoint with the wo_b attention-output
+# tensors of layers 10-35 replaced by drowzeys' "Keys" overlay, which removes the refusal behaviour).
+# The 1017 confidence-gate calibration is reused for 1214 but has not been validated against 1214.
+# The overlay is one file plus an index that redirects those tensors to it; the converter reads a
+# directory of symlinks to the official shards, so the variant costs no extra disk beyond the overlay.
+# 1017 uses rank<r>.dsw and rank<r>-abliterated.dsw; 1214 uses rank<r>-1214.dsw. `use abliterated`
+# (the same as `--abliterated --phase weights --phase serve`) and `use official` switch 1017 variants;
+# a model whose weights are already cut is not cut again. `variant` reports the release and variant.
+# The Engram shards and hash map are shared; 1214 currently reuses the 1017 confidence gate, which is
+# not calibrated/validated for 1214.
 #
 # FIXES=1 (the default; --no-fixes turns it off) serves with every pico-dgx-ds4 fix that has a switch:
 # streamed tool-call arguments, top_k 20, three reasoning-stall recoveries and, with VISION=1, the image
@@ -177,15 +187,25 @@ else
   WORK=${WORK:-$HERE}
 fi
 
-CKPT_REPO=${CKPT_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}
+MODEL_RELEASE_EXPLICIT=0
+[ -n "${MODEL_RELEASE+x}" ] && MODEL_RELEASE_EXPLICIT=1
+MODEL_RELEASE=${MODEL_RELEASE:-1017}                 # 1017 | 1214
+CKPT_REPO_1017=${CKPT_REPO_1017:-deepseek-ai/DeepSeek-V4.1-Flash-1017}
+CKPT_REPO_1214=${CKPT_REPO_1214:-deepseek-ai/DeepSeek-V4.1-Flash-1214}
+CKPT_1017=${CKPT_1017:-$WORK/DeepSeek-V4.1-Flash-1017}
+CKPT_1214=${CKPT_1214:-$WORK/DeepSeek-V4.1-Flash-1214}
+CKPT_REPO_OVERRIDE=${CKPT_REPO:-}
+CKPT_OVERRIDE=${CKPT:-}
+MODEL_NAME_OVERRIDE=${MODEL_NAME:-}
+ENCODING_OVERRIDE=${ENCODING:-}
 CKPT_REV=${CKPT_REV:-}                               # empty: the repository's default revision
-CKPT=${CKPT:-$WORK/DeepSeek-V4.1-Flash-1017}         # the checkpoint's directory
 # The model's variant: official, or abliterated (the official checkpoint plus an overlay that replaces
 # the wo_b attention-output tensors of layers 10-35). The overlay is one file and an index that
 # redirects those 52 tensors to it; the view is a directory of symlinks to the official shards, so it
 # costs no disk. The two variants need different weight files, so switching re-cuts them.
+VARIANT_EXPLICIT=0
+[ -n "${MODEL_VARIANT+x}" ] && VARIANT_EXPLICIT=1
 MODEL_VARIANT=${MODEL_VARIANT:-official}             # official (alias: normal) | abliterated
-VARIANT_EXPLICIT=0                                   # 1 when --official/--abliterated/--variant/--model/use was given
 # FIXES=1 (the default; --fixes / --no-fixes) turns on every pico-dgx-ds4 fix that has a switch:
 # streamed tool-call arguments, the model card's top_k 20, three reasoning-stall recoveries and, with
 # VISION=1, the engine's image prefix cache. The rest (the sampler's non-Latin token fix,
@@ -235,8 +255,6 @@ DSGB10_ADDR=${DSGB10_ADDR:-}                         # the front-end's addresses
 DSGB10_PORT=${DSGB10_PORT:-8888}                     # 8888 is the recipe's production endpoint
 # service.sh refuses port 8888 unless DSGB10_PROD=1, so that follows the port unless set explicitly
 if [ "$DSGB10_PORT" = 8888 ]; then DSGB10_PROD=${DSGB10_PROD:-1}; else DSGB10_PROD=${DSGB10_PROD:-0}; fi
-MODEL_NAME=${MODEL_NAME:-DeepSeek-V4.1-Flash-1017}
-ENCODING=${ENCODING:-1017}                           # dsfront's chat encoding: 1017 or v4.1
 VISION=${VISION:-1}                                  # 1: run the image encoder beside the service
 VISION_IMAGE=${VISION_IMAGE:-lmsysorg/sglang:dev-dsv41}  # the image the encoder runs in (torch, Pillow, safetensors)
 VISION_PORT=${VISION_PORT:-18950}                    # the encoder's port on rank 0's loopback
@@ -244,6 +262,29 @@ VISION_MAX_IMAGES=${VISION_MAX_IMAGES:-100}          # the encoder's --max-image
 VISION_MAX_ROWS=${VISION_MAX_ROWS:-40000}            # the encoder's --max-rows (image tokens per request)
 VISION_MEM=${VISION_MEM:-32g}                        # the encoder container's memory limit (see vision_start)
 VISION_NAME=${VISION_NAME:-dsgx10-vision}            # the encoder's container name
+
+select_model_release() {
+  case $MODEL_RELEASE in
+    1017)
+      CKPT_REPO=$CKPT_REPO_1017
+      CKPT=$CKPT_1017
+      MODEL_NAME=DeepSeek-V4.1-Flash-1017
+      ENCODING=1017
+      ;;
+    1214)
+      CKPT_REPO=$CKPT_REPO_1214
+      CKPT=$CKPT_1214
+      MODEL_NAME=DeepSeek-V4.1-Flash-1214
+      ENCODING=1214
+      ;;
+    *) die "MODEL_RELEASE='$MODEL_RELEASE' is not one this script knows (1017 | 1214)" ;;
+  esac
+  [ -z "$CKPT_REPO_OVERRIDE" ] || CKPT_REPO=$CKPT_REPO_OVERRIDE
+  [ -z "$CKPT_OVERRIDE" ] || CKPT=$CKPT_OVERRIDE
+  [ -z "$MODEL_NAME_OVERRIDE" ] || MODEL_NAME=$MODEL_NAME_OVERRIDE
+  [ -z "$ENCODING_OVERRIDE" ] || ENCODING=$ENCODING_OVERRIDE
+  if [ "$MODEL_RELEASE" = 1017 ]; then TOKENIZER=$WORK/tokenizer.json; else TOKENIZER=$WORK/tokenizer-1214.json; fi
+}
 INSTALL_DEPS=${INSTALL_DEPS:-0}                      # 1: apt-get the build dependencies (needs sudo)
 NET_APPLY=${NET_APPLY:-0}                            # 1: --phase net adds the links' addresses (sudo); either way it writes netplan files
 REDEPLOY=${REDEPLOY:-0}                              # 1: fetch the recipe, rebuild, restart (see redeploy)
@@ -1018,27 +1059,26 @@ ckpt_for_convert() {
   if [ "$MODEL_VARIANT" = abliterated ]; then printf '%s\n' "$ABLIT_VIEW"; else printf '%s\n' "$CKPT"; fi
 }
 
-# The weights' path for a variant, from a fleet value: the variant in the file name, so that switching
-# never overwrites the other one's 72 GiB files. .../weights/rank<r>.dsw becomes
-# .../weights/rank<r>-abliterated.dsw. Any variant suffix already there is replaced, so this is
-# idempotent and switching back to official removes it.
-variant_path() {  # fleet-value [variant]
-  local p=$1 v=${2:-$MODEL_VARIANT}
-  # Drop a variant suffix this script added before, keeping the .dsw, so the function is idempotent.
+# The weights' path for a release/variant, from a fleet value, so switching never overwrites another
+# model's 72 GiB files. 1017 official retains the original rank<r>.dsw names.
+variant_path() {  # fleet-value [variant] [release]
+  local p=$1 v=${2:-$MODEL_VARIANT} release=${3:-$MODEL_RELEASE}
+  # Normalize this script's suffixes first, making release/variant changes idempotent.
   case $p in
     *-abliterated.dsw) p=${p%-abliterated.dsw}.dsw ;;
     *-official.dsw) p=${p%-official.dsw}.dsw ;;
   esac
-  if [ "$v" = official ]; then printf '%s\n' "$p"; return 0; fi
   case $p in
-    *.dsw) printf '%s\n' "${p%.dsw}-$v.dsw" ;;
-    *) printf '%s\n' "$p.$v" ;;
+    *-1214.dsw) p=${p%-1214.dsw}.dsw ;;
   esac
+  [ "$release" != 1214 ] || p=${p%.dsw}-1214.dsw
+  [ "$v" != abliterated ] || p=${p%.dsw}-abliterated.dsw
+  printf '%s\n' "$p"
 }
 
 # The weights' path for a rank, as the engine will read it (the fleet file's value, {rank} substituted).
-variant_weights() {  # rank [variant]
-  variant_path "$(fleet_rank "$(fleet_get "RANK$1_WEIGHTS")" "$1")" "${2:-$MODEL_VARIANT}"
+variant_weights() {  # rank [variant] [release]
+  variant_path "$(fleet_rank "$(fleet_get "RANK$1_WEIGHTS")" "$1")" "${2:-$MODEL_VARIANT}" "${3:-$MODEL_RELEASE}"
 }
 
 # The engine reads RANK<r>_WEIGHTS from the fleet file (main.cpp's path()), not from this script, so the
@@ -1079,7 +1119,7 @@ fleet_set_weights_variant() {
     return 0
   fi
   mv -f "$tmp" "$FLEET"
-  step "fleet file: RANK<r>_WEIGHTS now names the $MODEL_VARIANT weights"
+  step "fleet file: RANK<r>_WEIGHTS now names the $MODEL_RELEASE $MODEL_VARIANT weights"
   load_fleet
 }
 
@@ -1137,8 +1177,8 @@ PY
   step "abliterated view: $ABLIT_VIEW (symlinks to $CKPT, plus $ABLIT_FILE)"
 }
 
-# The variant's own marker, so that a switch re-cuts the weights and a repeat does not.
-variant_marker() { printf '%s\n' "$STATE/variant.$MODEL_VARIANT"; }
+# The model's own marker, so that switching releases or variants re-cuts weights and a repeat does not.
+variant_marker() { printf '%s\n' "$STATE/model.$MODEL_RELEASE.$MODEL_VARIANT"; }
 
 # The weight file rank 0's engine opened, from its log, or "" when there is no log. The engine prints it
 # on its first line, as "...; weights <path>; ...". Only that line: later lines mention weights too
@@ -1153,9 +1193,14 @@ running_weights() {
 # The variant the weights on disk were cut from, or "" when nothing says.
 weights_variant() {
   local f
+  for f in "$STATE"/model.*; do
+    [ -f "$f" ] || continue
+    printf '%s\n' "${f##*/model.}"
+    return 0
+  done
   for f in "$STATE"/variant.*; do
     [ -f "$f" ] || continue
-    printf '%s\n' "${f##*/variant.}"
+    printf '1017.%s\n' "${f##*/variant.}"
     return 0
   done
   printf '\n'
@@ -1165,22 +1210,23 @@ weights_variant() {
 # The last one is the only proof: the engine prints the file it opened as its first log line, so a
 # settings file or a marker cannot lie about it.
 cmd_variant() {
-  local was d log loaded running want
+  local was d log loaded running want want_release want_variant
   was=$(weights_variant)
-  # A read-only command has to say what is on disk, not what the default would be: MODEL_VARIANT
-  # defaults to official, which is the wrong answer when the weights are the abliterated ones.
-  want=$MODEL_VARIANT
-  if [ "$VARIANT_EXPLICIT" = 0 ] && [ -n "$was" ]; then want=$was; fi
-  printf 'this run:   %s\n' "$want"
+  # A read-only command reports the on-disk model unless a selector was explicitly requested.
+  want=$MODEL_RELEASE.$MODEL_VARIANT
+  if [ "$VARIANT_EXPLICIT" = 0 ] && [ "$MODEL_RELEASE_EXPLICIT" = 0 ] && [ -n "$was" ]; then want=$was; fi
+  want_release=${want%%.*}
+  want_variant=${want#*.}
+  printf 'this run:   %s %s\n' "$want_release" "$want_variant"
   printf 'on disk:    %s\n' "${was:-unknown (no weights cut by this script yet)}"
-  if [ "$want" = abliterated ]; then
+  if [ "$want" = 1017.abliterated ]; then
     printf 'overlay:    %s/%s\n' "$ABLIT_DL" "$ABLIT_FILE"
     printf 'view:       %s\n' "$ABLIT_VIEW"
   fi
   if [ -r "$FLEET" ] && [ -r "$SRC/engine/server/fleet.sh" ]; then
     load_fleet
     printf 'fleet file: %s\n' "$(fleet_rank "$(fleet_get RANK0_WEIGHTS)" 0)"
-    printf 'weights:    %s\n' "$(variant_weights 0 "$want")"
+    printf 'weights:    %s\n' "$(variant_weights 0 "$want_variant" "$want_release")"
     d=$(local_path "$FLEET_SERVICE_DIR")/logs
     log=$d/rank.0.log
     if [ -f "$log" ]; then
@@ -1188,9 +1234,10 @@ cmd_variant() {
       if [ -n "$loaded" ]; then
         printf 'running:    %s\n' "$loaded"
         case $loaded in
-          *-abliterated.dsw) running=abliterated ;;
-          *-official.dsw) running=official ;;
-          *) running=official ;;
+          *-1214.dsw) running=1214.official ;;
+          *-abliterated.dsw) running=1017.abliterated ;;
+          *-official.dsw | *.dsw) running=1017.official ;;
+          *) running=unknown ;;
         esac
         if [ "$running" = "$want" ]; then
           printf '            (the running engine has the %s weights)\n' "$running"
@@ -1216,24 +1263,28 @@ cmd_variant() {
   fi
   # The hint is how to make the disk match what this run would serve, so it names $want, not $was.
   if [ -n "$was" ] && [ "$was" != "$want" ]; then
-    printf '\nswitch: ./deploy-switchless.sh use %s\n' "$want"
+    printf '\nswitch: MODEL_RELEASE=%s MODEL_VARIANT=%s ./deploy-switchless.sh --phase weights --phase serve\n' \
+      "$want_release" "$want_variant"
   fi
 }
 
-# Switching variants re-cuts the weights: the two are different bytes, and the phase's "already there"
-# check would otherwise keep the old ones. Called before the phase loop.
+# Switching releases or variants re-cuts the weights; the phase's "already there" check would
+# otherwise keep another model's files. Called before the phase loop.
 variant_switch() {
-  local was
+  local was want was_release
   was=$(weights_variant)
-  if [ "$was" != "$MODEL_VARIANT" ]; then
+  want=$MODEL_RELEASE.$MODEL_VARIANT
+  if [ "$was" != "$want" ]; then
     if [ -n "$was" ]; then
-      log "the model's variant changes: $was -> $MODEL_VARIANT (the weights are re-cut)"
-      rm -f "$STATE"/variant.* "$STATE/weights.done"
+      log "the model changes: $was -> $want (the weights are re-cut)"
+      was_release=${was%%.*}
+      [ "$was_release" = "$MODEL_RELEASE" ] || rm -f "$STATE/checkpoint.done"
     fi
+    rm -f "$STATE"/variant.* "$STATE"/model.* "$STATE/weights.done"
     mkdir -p "$STATE"
     : > "$(variant_marker)"
   fi
-  # The engine reads RANK<r>_WEIGHTS from the fleet file, so it has to name this variant's files even
+  # The engine reads RANK<r>_WEIGHTS from the fleet file, so it has to name this model's files even
   # when the marker already agrees (a hand-edited fleet file, or a first run after an upgrade).
   fleet_set_weights_variant
 }
@@ -1299,7 +1350,6 @@ phase_checkpoint() {
 }
 
 # dsfront's tokenizer, kept outside the checkpoint so that KEEP_CHECKPOINT=0 does not take it
-TOKENIZER=$WORK/tokenizer.json
 keep_tokenizer() {
   [ -f "$CKPT/tokenizer.json" ] || die "$CKPT: no tokenizer.json"
   cp -f "$CKPT/tokenizer.json" "$TOKENIZER"
@@ -1451,6 +1501,9 @@ phase_engram() {
 
 phase_gate() {
   load_fleet
+  if [ "$MODEL_RELEASE" = 1214 ] && [ "$TUNED" = 1 ]; then
+    warn "using the repository's existing Wave 12 confidence gate with 1214; its calibration has not been validated for this release"
+  fi
   # The learned confidence gates: the same files at the same paths on all four boxes. start.sh's
   # max-speed profile uses cfmlp_wave12.bin (the repo root), its lossless profile cfmlp_cml.bin
   # (tools/stack4); serve_settings names whichever PROFILE asks for.
@@ -1765,12 +1818,15 @@ need_model_files() {
   done
   if [ ${#missing[@]} -gt 0 ]; then
     for r in "${missing[@]}"; do warn "missing: $r"; done
-    die "the model's files are not there ($MODEL_VARIANT): run ./deploy-switchless.sh --phase weights --phase engram --phase gate (or 'deploy' for every phase)"
+    die "the model's files are not there ($MODEL_RELEASE $MODEL_VARIANT): run ./deploy-switchless.sh --phase weights --phase engram --phase gate (or 'deploy' for every phase)"
   fi
 }
 
 phase_serve() {
   load_fleet
+  if [ "$MODEL_RELEASE" = 1214 ] && [ "$TUNED" = 1 ]; then
+    warn "1214 is served with the existing Wave 12 confidence gate; validate quality before production use"
+  fi
   ensure_ring_dirs
   need_bins "$SRC/engine/build/server/dsgb10_rank" "$SRC/frontend/target/release/dsfront"
   need_model_files
@@ -2041,7 +2097,7 @@ instructions() {
   printf '  ./deploy-switchless.sh status     what it is doing, and the boxes\n'
   printf '  ./deploy-switchless.sh logs       the last lines of its logs\n'
   printf '  ./deploy-switchless.sh crash      why the engine last died: exit code, its last words, OOM\n'
-  printf '  ./deploy-switchless.sh variant    which model variant is on disk, and which this run serves\n'
+  printf '  ./deploy-switchless.sh variant    which release/variant is on disk, and which this run serves\n'
   printf '  ./deploy-switchless.sh key        the API key, as an Authorization header\n'
   printf '  ./deploy-switchless.sh key set K  adopt K as the key (share one with the other recipe)\n'
   printf '  ./deploy-switchless.sh use abliterated   serve the abliterated model, every fix on (cuts its weights once)\n'
@@ -2067,6 +2123,7 @@ main() {
       --ref) REF=$2; shift 2 ;;
       --repo) REPO_URL=$2; REPO_URL_SET=1; shift 2 ;;
       --profile) PROFILE=$2; shift 2 ;;
+      --release | --model-release) MODEL_RELEASE=$2; MODEL_RELEASE_EXPLICIT=1; shift 2 ;;
       --hairpin) HAIRPIN=1; shift ;;
       --no-hairpin) HAIRPIN=0; shift ;;
       --vision) VISION=1; shift ;;
@@ -2092,6 +2149,20 @@ main() {
     esac
   done
 
+  select_model_release
+  local current_model
+  current_model=$(weights_variant)
+  if [ -n "$current_model" ]; then
+    if [ "$MODEL_RELEASE_EXPLICIT" = 0 ]; then
+      MODEL_RELEASE=${current_model%%.*}
+    fi
+    if [ "$VARIANT_EXPLICIT" = 0 ] && [ "$MODEL_RELEASE_EXPLICIT" = 0 ]; then
+      MODEL_VARIANT=${current_model#*.}
+    fi
+    if [ "$MODEL_RELEASE_EXPLICIT" = 0 ] || [ "$VARIANT_EXPLICIT" = 0 ]; then
+      select_model_release
+    fi
+  fi
   mkdir -p "$STATE"
 
   case $MODEL_VARIANT in
@@ -2099,6 +2170,9 @@ main() {
     official | abliterated) ;;
     *) die "MODEL_VARIANT='$MODEL_VARIANT' is not one this script knows (official | normal | abliterated)" ;;
   esac
+  if [ "$MODEL_RELEASE" = 1214 ] && [ "$MODEL_VARIANT" = abliterated ]; then
+    die "the Keys abliterated overlay is for 1017 only; use MODEL_VARIANT=official for 1214"
+  fi
   case $FIXES in
     0 | 1) ;;
     *) die "FIXES='$FIXES' is 0 or 1" ;;
@@ -2107,8 +2181,13 @@ main() {
   if [ -n "$CMD" ]; then
     case $CMD in
       deploy | use) ;;  # the phase loop below
-      start) phase_serve; exit 0 ;;
+      start)
+        if [ "$MODEL_RELEASE_EXPLICIT" = 1 ] || [ "$VARIANT_EXPLICIT" = 1 ]; then variant_switch; fi
+        phase_serve
+        exit 0
+        ;;
       restart)
+        if [ "$MODEL_RELEASE_EXPLICIT" = 1 ] || [ "$VARIANT_EXPLICIT" = 1 ]; then variant_switch; fi
         load_fleet
         ensure_ring_dirs
         service_stop
@@ -2213,7 +2292,11 @@ main() {
     # that already serves with these settings alone), so `deploy` always ends by making sure the
     # service is up. build is not skipped when the clone moved past the binary either: a marker from
     # an earlier commit would otherwise serve a binary that predates the flags this script passes.
-    if [ "$p" != serve ] && [ ${#ONLY[@]} -eq 0 ] && [ -f "$STATE/$p.done" ] && [ "$FORCE" = 0 ]; then
+    if [ "$p" = checkpoint ] && [ ${#ONLY[@]} -eq 0 ] && [ "$FORCE" = 0 ] &&
+      { [ ! -f "$CKPT/model.safetensors.index.json" ] || [ ! -f "$CKPT/tokenizer.json" ] ||
+        [ ! -f "$CKPT/inference/config.json" ]; }; then
+      log "checkpoint: the selected $MODEL_RELEASE checkpoint is incomplete; checking it"
+    elif [ "$p" != serve ] && [ ${#ONLY[@]} -eq 0 ] && [ -f "$STATE/$p.done" ] && [ "$FORCE" = 0 ]; then
       if [ "$p" = build ] && [ "$(binary_commit || true)" != "$(git -C "$REPO" rev-parse HEAD 2> /dev/null || true)" ]; then
         log "$p: the clone moved past the binary ($(binary_commit || true)): building again"
       else

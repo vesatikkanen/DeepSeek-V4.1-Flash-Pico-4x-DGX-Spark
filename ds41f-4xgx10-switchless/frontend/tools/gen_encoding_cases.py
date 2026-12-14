@@ -6,14 +6,15 @@ Runs anywhere with Python 3.10+ (encoding.py has no dependencies), e.g. in the c
     docker run --rm -v $PWD/ref/encoding:/enc:ro -v $PWD/frontend:/work:ro -v ~/dsgb10-data/frontend:/out \\
         --entrypoint /opt/sglang/bin/python3 dsv41-4x-spark:canary-roce /work/tools/gen_encoding_cases.py
 
-ENC (default /enc) is the encoding/ directory to follow: ref/encoding for DeepSeek-V4.1-Flash, or
-ref/encoding-1017 for DeepSeek-V4.1-Flash-1017, whose cases need `dsfront enccheck FILE --encoding 1017`.
+ENC (default /enc) is the encoding/ directory to follow: ref/encoding for DeepSeek-V4.1-Flash,
+ref/encoding-1017 for DeepSeek-V4.1-Flash-1017, or ref/encoding-1214 for DeepSeek-V4.1-Flash-1214.
+Use `dsfront enccheck FILE --encoding 1017` or `--encoding 1214` for those releases.
 Against 1017's the suite also covers tool namespaces, tool results that do not start a turn and tool
 messages' own content blocks; V4.1's cases are the same as before.
 
 Writes /out/enc_cases.jsonl, one case per line:
   {"kind": "encode", "name", "messages", "context", "thinking_mode", "drop_thinking", "add_bos",
-   "reasoning_effort" (absent = None), "prompt" | "error", "images"}
+   "reasoning_effort" (absent = None), "prompt" | "error", "images", optional "spans" (1214)
   {"kind": "parse", "name", "text", "thinking_mode", "result" | "error"}
 The suite: the publisher's five golden examples, targeted cases for each feature and quirk, random
 conversations (system prompts, tools, reasoning, tool calls with every argument shape, tool results in
@@ -254,6 +255,9 @@ def add_encode(name, messages, thinking_mode, context=None, drop_thinking=True, 
                                             return_multi_modal_data=True, **kwargs)
         case["prompt"] = prompt
         case["images"] = media["images"]
+        spans = getattr(prompt, "spans", None)
+        if spans is not None:
+            case["spans"] = spans
     except Exception as e:  # the port must fail too
         case["error"] = f"{type(e).__name__}: {e}"
     cases.append(case)
@@ -309,6 +313,12 @@ def targeted():
         add_encode(f"user_int_content_{mode}", [{"role": "user", "content": 5}], mode)
         add_encode(f"system_int_content_{mode}", [{"role": "system", "content": 5}, u], mode)
         add_encode(f"assistant_float_content_{mode}", [u, {"role": "assistant", "content": 2.50}], mode)
+        add_encode(f"grounding_user_literal_{mode}", [{"role": "user", "content": "literal <｜point｜> marker"}], mode)
+        add_encode(
+            f"grounding_assistant_controls_{mode}",
+            [u, {"role": "assistant", "content": "<｜polygon｜>p<｜/polygon｜><｜point｜>q<｜/point｜><｜box｜>b<｜/box｜><｜ref｜>r<｜/ref｜>"}],
+            mode,
+        )
         add_encode(f"user_empty_blocks_{mode}", [{"role": "user", "content": []}], mode)
         add_encode(f"user_blocks_{mode}", [{"role": "user", "content_blocks": [{"type": "text", "text": "x"}, {"type": "thing"}]}], mode)
         add_encode(f"placeholder_in_text_{mode}", [{"role": "user", "content": "x" + enc.IMAGE_PLACEHOLDER}], mode)

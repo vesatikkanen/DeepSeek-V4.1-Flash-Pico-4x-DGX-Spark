@@ -484,7 +484,7 @@ async fn model_by_id(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
 
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
-    pub prompt: String,
+    pub prompt: crate::encoding::Prompt,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub tool_prefill: ToolPrefill,
@@ -518,7 +518,7 @@ pub struct Prepared {
 impl Prepared {
     /// The same request with a different prompt: a reasoning stall's continuation. The parser starts in
     /// the content phase, since the prompt now ends with the think block's end.
-    fn continued(&self, prompt: String) -> Prepared {
+    fn continued(&self, prompt: crate::encoding::Prompt) -> Prepared {
         Prepared {
             prompt,
             mode: ThinkingMode::Chat,
@@ -1021,10 +1021,10 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     // In Chat mode, prefill the DSML opening for forced tool_choice so compliance is deterministic.
     let tool_prefill = if mode == ThinkingMode::Chat && !tools.is_empty() {
         if let Some(name) = forced_name {
-            prompt.push_str(&format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"));
+            prompt.push_text(&format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"));
             ToolPrefill::Invoke(name)
         } else if force_required {
-            prompt.push_str("\n\n<｜DSML｜ calls>\n");
+            prompt.push_text("\n\n<｜DSML｜ calls>\n");
             ToolPrefill::Calls
         } else {
             ToolPrefill::None
@@ -1292,7 +1292,7 @@ struct Gen {
     session_id: u64,
     /// the session this one was forked from, if any (PR #29's terminal callback releases it)
     base_session_id: u64,
-    prompt_text: String,
+    prompt_text: crate::encoding::Prompt,
     prompt_ids: Vec<u32>,
     /// Non-empty for vision sessions: `(start, rows, hash)` spans for collision-free prefix reuse.
     img_sigs: Vec<(usize, u32, u64)>,
@@ -1426,7 +1426,7 @@ impl Gen {
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
                                 self.stalled = loop_is_in_thinking(
-                                    &self.prompt_text,
+                                    &self.prompt_text.text,
                                     self.app.think_end_id,
                                     out_ids,
                                     keep,
@@ -1673,7 +1673,7 @@ impl Gen {
     }
 
     fn parser_was_thinking(&self) -> bool {
-        self.prompt_text.ends_with(crate::encoding::THINK_START)
+        self.prompt_text.text.ends_with(crate::encoding::THINK_START)
     }
 
     /// The prompt that continues this request out of its reasoning block: what it was given, the
@@ -1681,14 +1681,14 @@ impl Gen {
     /// instead of narrating the intention to. The reasoning kept is bounded and cut at a line
     /// boundary, so a long stall cannot grow the prompt without limit; the tail is what the stall
     /// guard found degenerate, so the head is the part worth keeping.
-    fn continuation_prompt(&self) -> String {
+    fn continuation_prompt(&self) -> crate::encoding::Prompt {
         const KEEP: usize = 8192;
         let mut s = self.prompt_text.clone();
         let gen = String::from_utf8_lossy(&self.gen_bytes);
         let keep = gen.len().min(KEEP);
         let cut = gen[..keep].rfind('\n').map_or(keep, |i| i + 1);
-        s.push_str(&gen[..cut]);
-        s.push_str(crate::encoding::THINK_END);
+        s.push_text(&gen[..cut]);
+        s.push_special(crate::encoding::THINK_END);
         s
     }
 }
@@ -1729,7 +1729,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     }
     let (mut reservation, prediction) = {
         let app2 = app.clone();
-        let text = p.prompt.clone();
+        let prompt = p.prompt.clone();
         let parts = p.prediction.clone();
         let p_loop = p.loop_mode;
         // The engine keeps fewer sessions than this table does (its store is sized in GiB, this table
@@ -1738,7 +1738,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         // read again. Trim to what the engine can hold, so the reuse this table plans is one the
         // engine can honour.
         let engine_max = info.max_sessions as usize;
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
             let mut pred: Vec<u32> = Vec::new();
             for part in &parts {
@@ -1752,11 +1752,13 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             }
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = if p_loop {
-                t.plan_fresh(&text, &app2.tok, app2.cfg.tokenize_threads)
+            let plan = if p_loop {
+                t.plan_fresh(&prompt, app2.cfg.encoding, &app2.tok, app2.cfg.tokenize_threads)
             } else {
-                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
-            };
+                t.plan(&prompt, app2.cfg.encoding, &app2.tok, app2.cfg.tokenize_threads)
+            }
+            ?;
+            let (plan, released) = plan;
             let mut released = released;
             let trimmed = t.trim_to(engine_max, plan.session_id);
             if !trimmed.is_empty() {
@@ -1769,10 +1771,11 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             released.extend(trimmed);
             drop(t);
             app2.release_sessions(released);
-            (PlannedText { app: app2, plan, submitted: false }, pred)
+            Ok((PlannedText { app: app2, plan, submitted: false }, pred))
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e))?
     };
     let plan = &mut reservation.plan;
     let ctx = info.max_context as usize;
@@ -1830,7 +1833,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let (req_id, rx) = app.engine.submit_with_done(submit, Some(Box::new(on_done))).map_err(unavailable)?;
     reservation.submitted = true;
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
-    eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.len()));
+    eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.text.len()));
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1979,10 +1982,17 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
     })?;
     let raw_ids = {
-        let (app2, text) = (app.clone(), p.prompt.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+        let (app2, prompt) = (app.clone(), p.prompt.clone());
+        tokio::task::spawn_blocking(move || {
+            if app2.cfg.encoding == Encoding::V41_1214 {
+                app2.tok.encode_spans(&prompt.text, &prompt.spans)
+            } else {
+                Ok(app2.tok.encode_parallel(&prompt.text, app2.cfg.tokenize_threads))
+            }
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e))?
     };
     let (ids, starts) = crate::vision::expand(&raw_ids, &enc.rows).map_err(bad)?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
@@ -2274,7 +2284,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
 /// The request's record, with --dump-dir.
 fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
     if let Some(dir) = &app.cfg.dump_dir {
-        let rec = json!({"request": req, "prompt": p.prompt, "ids": gen.prompt_ids, "session": gen.session_id, "req_id": gen.req_id});
+        let rec = json!({"request": req, "prompt": p.prompt.text, "ids": gen.prompt_ids, "session": gen.session_id, "req_id": gen.req_id});
         if let Err(e) = std::fs::write(dir.join(format!("{:06}.json", gen.req_id)), rec.to_string()) {
             eprintln!("dump: {e}");
         }
@@ -2597,7 +2607,7 @@ pub(crate) mod tests {
                     }
                     let p = prepare(&cfg, &r).unwrap_or_else(|e| panic!("{field} {v}: {e}"));
                     assert_eq!(p.mode, ThinkingMode::Thinking, "{field} {v}");
-                    assert!(p.prompt.contains(&format!("Reasoning Effort: {want} ")), "{field} {v}");
+                    assert!(p.prompt.text.contains(&format!("Reasoning Effort: {want} ")), "{field} {v}");
                 }
             }
         }
@@ -2619,7 +2629,7 @@ pub(crate) mod tests {
             let cfg = ServerConfig { encoding, ..cfg() };
             let p = prepare(&cfg, &request()).unwrap();
             assert_eq!(p.mode, ThinkingMode::Chat);
-            assert!(!p.prompt.contains("Reasoning Effort:") && !p.prompt.ends_with("<think>"));
+            assert!(!p.prompt.text.contains("Reasoning Effort:") && !p.prompt.text.ends_with("<think>"));
             // a request can still ask for it
             let mut r = request();
             r["reasoning_effort"] = json!("high");
@@ -2643,20 +2653,20 @@ pub(crate) mod tests {
             cfg.encoding = encoding;
             let p = prepare(&cfg, &request()).unwrap();
             assert_eq!(p.mode, ThinkingMode::Thinking);
-            assert!(p.prompt.contains("Reasoning Effort: 75 "));
-            assert!(p.prompt.ends_with("<think>"));
+            assert!(p.prompt.text.contains("Reasoning Effort: 75 "));
+            assert!(p.prompt.text.ends_with("<think>"));
             for &(name, budget) in EFFORT_LEVELS {
                 let mut r = request();
                 r["reasoning_effort"] = json!(name);
                 let p = prepare(&cfg, &r).unwrap();
                 if name == "none" {
                     assert_eq!(p.mode, ThinkingMode::Chat);
-                    assert!(!p.prompt.contains("Reasoning Effort:"));
-                    assert!(!p.prompt.ends_with("<think>"));
+                    assert!(!p.prompt.text.contains("Reasoning Effort:"));
+                    assert!(!p.prompt.text.ends_with("<think>"));
                 } else {
                     let budget = budget.unwrap_or(cfg.default_effort);
                     assert_eq!(p.mode, ThinkingMode::Thinking);
-                    assert!(p.prompt.contains(&format!("Reasoning Effort: {budget} ")), "{name}");
+                    assert!(p.prompt.text.contains(&format!("Reasoning Effort: {budget} ")), "{name}");
                 }
             }
         }
@@ -2707,7 +2717,7 @@ pub(crate) mod tests {
             ] {
                 let p = with(&cfg, off.clone()).unwrap();
                 assert_eq!(p.mode, ThinkingMode::Chat, "{off}");
-                assert!(!p.prompt.contains("Reasoning Effort:") && !p.prompt.ends_with("<think>"), "{off}");
+                assert!(!p.prompt.text.contains("Reasoning Effort:") && !p.prompt.text.ends_with("<think>"), "{off}");
             }
             // enabled switches it on, at the default effort or the one the request names
             for (on, budget) in [
@@ -2719,7 +2729,7 @@ pub(crate) mod tests {
             ] {
                 let p = with(&cfg, on.clone()).unwrap();
                 assert_eq!(p.mode, ThinkingMode::Thinking, "{on}");
-                assert!(p.prompt.contains(&format!("Reasoning Effort: {budget} ")) && p.prompt.ends_with("<think>"), "{on}");
+                assert!(p.prompt.text.contains(&format!("Reasoning Effort: {budget} ")) && p.prompt.text.ends_with("<think>"), "{on}");
             }
             // no opinion: the server default
             for auto in [json!({"thinking": {"type": "auto"}}), json!({"thinking": {"type": "adaptive"}}), json!({"thinking": null}), json!({"thinking": {}})] {
@@ -2859,9 +2869,9 @@ pub(crate) mod tests {
                                     let p = prepare(&cfg, &r).unwrap_or_else(|e| panic!("main took {r}; now: {e}"));
                                     assert_eq!(p.mode == ThinkingMode::Thinking, want, "{r} (server default {default_thinking}); main thinking: {main_thinks}");
                                     if want {
-                                        assert!(p.prompt.contains(&format!("Reasoning Effort: {main_effort} ")) && p.prompt.ends_with("<think>"), "{r}: main's effort is {main_effort}");
+                                        assert!(p.prompt.text.contains(&format!("Reasoning Effort: {main_effort} ")) && p.prompt.text.ends_with("<think>"), "{r}: main's effort is {main_effort}");
                                     } else {
-                                        assert!(!p.prompt.contains("Reasoning Effort:") && !p.prompt.ends_with("<think>"), "{r}");
+                                        assert!(!p.prompt.text.contains("Reasoning Effort:") && !p.prompt.text.ends_with("<think>"), "{r}");
                                     }
                                     // the guarantees, spelled out
                                     if !main_thinks && !on_by_field {
@@ -2925,7 +2935,7 @@ pub(crate) mod tests {
             r["reasoning_effort"] = json!(name);
             assert_eq!(main_rule(&cfg, &r), (true, 75));
             let p = prepare(&cfg, &r).unwrap();
-            assert!(p.mode == ThinkingMode::Thinking && p.prompt.contains(&format!("Reasoning Effort: {now} ")), "{name}");
+            assert!(p.mode == ThinkingMode::Thinking && p.prompt.text.contains(&format!("Reasoning Effort: {now} ")), "{name}");
         }
         // `none` switches off in any case and with spaces (main: only the exact lower-case word)
         let mut r = request();
@@ -2978,10 +2988,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         let p = prepare(&cfg(), &req).unwrap();
-        assert!(p.prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100"));
-        assert!(p.prompt.contains("be brief\n\n## Tools"));
-        assert!(p.prompt.contains("{\"name\": \"f\", \"parameters\": {\"type\": \"object\"}}"));
-        assert!(p.prompt.ends_with("<｜User｜>hi<｜Assistant｜><think>"));
+        assert!(p.prompt.text.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100"));
+        assert!(p.prompt.text.contains("be brief\n\n## Tools"));
+        assert!(p.prompt.text.contains("{\"name\": \"f\", \"parameters\": {\"type\": \"object\"}}"));
+        assert!(p.prompt.text.ends_with("<｜User｜>hi<｜Assistant｜><think>"));
         assert_eq!((p.max_tokens, p.tools, p.mode), (32768, true, ThinkingMode::Thinking));
         assert_eq!(p.stops, vec!["x".to_string()]);
     }
@@ -3092,7 +3102,7 @@ pub(crate) mod tests {
         // required in Chat mode prefills DSML calls header
         let p = prepare(&cfg(), &json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools, "tool_choice": "required"})).unwrap();
         assert_eq!(p.tool_prefill, ToolPrefill::Calls);
-        assert!(p.prompt.ends_with("\n\n<｜DSML｜ calls>\n"));
+        assert!(p.prompt.text.ends_with("\n\n<｜DSML｜ calls>\n"));
         // named function filters tools and prefills invoke header in Chat mode
         let p = prepare(&cfg(), &json!({
             "messages": [{"role": "user", "content": "hi"}],
@@ -3100,8 +3110,8 @@ pub(crate) mod tests {
             "tool_choice": {"type": "function", "function": {"name": "get_stock"}}
         })).unwrap();
         assert_eq!(p.tool_prefill, ToolPrefill::Invoke("get_stock".into()));
-        assert!(p.prompt.contains("get_stock") && !p.prompt.contains("get_weather"));
-        assert!(p.prompt.ends_with("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_stock\">\n"));
+        assert!(p.prompt.text.contains("get_stock") && !p.prompt.text.contains("get_weather"));
+        assert!(p.prompt.text.ends_with("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_stock\">\n"));
         // named function in Thinking mode does NOT prefill DSML (model thinks first)
         let p = prepare(&cfg(), &json!({
             "messages": [{"role": "user", "content": "hi"}],
@@ -3110,7 +3120,7 @@ pub(crate) mod tests {
             "tool_choice": {"type": "function", "function": {"name": "get_stock"}}
         })).unwrap();
         assert_eq!(p.tool_prefill, ToolPrefill::None);
-        assert!(p.prompt.ends_with("<think>") && !p.prompt.contains("get_weather"));
+        assert!(p.prompt.text.ends_with("<think>") && !p.prompt.text.contains("get_weather"));
         // missing tool_choice function errors 400
         assert!(prepare(&cfg(), &json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools, "tool_choice": {"type": "function", "function": {"name": "nope"}}})).is_err());
         // response_format attaches schema block to prompt
@@ -3118,8 +3128,8 @@ pub(crate) mod tests {
             "messages": [{"role": "user", "content": "Ada"}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "p", "schema": {"type": "object", "properties": {"name": {"type": "string"}}}}}
         })).unwrap();
-        assert!(p.prompt.contains("## Response Format:"));
-        assert!(p.prompt.contains("\"properties\""));
+        assert!(p.prompt.text.contains("## Response Format:"));
+        assert!(p.prompt.text.contains("\"properties\""));
         assert!(p.json_mode);
     }
 
